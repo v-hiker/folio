@@ -1,0 +1,15 @@
+.git
+.github
+tests
+data
+__pycache__
+*.pyc
+*.pyo
+*.db*
+*.md
+LICENSE
+deploy_to_nas.py
+docker-compose*.yml
+.env*
+.gitignore
+.dockerignore

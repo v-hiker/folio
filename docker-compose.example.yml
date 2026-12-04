@@ -1,0 +1,25 @@
+services:
+  folio:
+    # image: ghcr.io/v-hiker/folio:latest
+    build: .
+    container_name: folio
+    restart: unless-stopped
+    ports:
+      - "${FOLIO_PORT:-9096}:9096"
+    environment:
+      FOLIO_TZ: "${FOLIO_TZ:-UTC}"
+      FOLIO_DATA_DIR: "/data"
+      FOLIO_ALLOWED_ROOTS: "${FOLIO_ALLOWED_ROOTS:-/media}"
+      FOLIO_DEFAULT_LIBRARY: "${FOLIO_DEFAULT_LIBRARY:-}"
+      FOLIO_VOLUME_LABELS: "${FOLIO_VOLUME_LABELS:-}"
+      FOLIO_AUTH_ENABLED: "${FOLIO_AUTH_ENABLED:-0}"
+    volumes:
+      # Persist SQLite index, thumbnails & AI models
+      - ./data:/data
+      # Mount your local photo/video libraries (add :ro if read-only)
+      - ${MEDIA_HOST_PATH:-./media}:/media
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9096/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

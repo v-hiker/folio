@@ -1,0 +1,1492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Folio · 画册图库</title>
+  <link rel="stylesheet" href="/static/styles.css?v=2.5.4" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem("folio_ui_state_v1");
+        var ui = raw ? JSON.parse(raw) : {};
+        var t = (ui && ui.theme) || localStorage.getItem("folio_theme") || "light";
+        var a = (ui && ui.accent) || localStorage.getItem("folio_accent") || "cobalt";
+        var f = (ui && ui.font) || localStorage.getItem("folio_font") || "editorial";
+        var d = (ui && ui.density) || localStorage.getItem("folio_density") || "comfortable";
+        var eff = t === "auto"
+          ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+          : (t === "dark" ? "dark" : "light");
+        var root = document.documentElement;
+        root.dataset.theme = eff;
+        root.dataset.accent = a;
+        root.dataset.font = f;
+        root.dataset.density = d;
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- PRIMARY LEFT NAVIGATION RAIL -->
+    <div class="nav-backdrop hidden" id="nav-backdrop"></div>
+    <aside class="nav-rail" id="nav-rail" aria-label="主导航">
+      <div class="nav-brand-wrap">
+        <a class="brand" href="#v=browse" id="brand-home">
+          <span class="brand-mark">F</span>
+          <span class="brand-copy">
+            <strong class="brand-name">FOLIO</strong>
+            <span class="brand-sub">画册</span>
+          </span>
+        </a>
+      </div>
+
+      <nav class="nav-menu" aria-label="主视图切换">
+        <button class="nav-item" data-view="timeline" type="button" title="图库时间轴">
+          <span class="nav-ico" data-icon="images" data-size="17"></span>
+          <span class="nav-label">图库</span>
+        </button>
+        <button class="nav-item active" data-view="browse" type="button" title="文件夹目录浏览">
+          <span class="nav-ico" data-icon="folder-open" data-size="17"></span>
+          <span class="nav-label">文件夹</span>
+        </button>
+        <button class="nav-item" data-view="favorites" type="button" title="已收藏的目录与作品">
+          <span class="nav-ico" data-icon="star" data-size="17"></span>
+          <span class="nav-label">收藏</span>
+        </button>
+        <button class="nav-item" data-view="recent" type="button" title="最近添加">
+          <span class="nav-ico" data-icon="clock" data-size="17"></span>
+          <span class="nav-label">最近添加</span>
+        </button>
+
+        <div class="nav-group-sep" aria-hidden="true"></div>
+
+        <button class="nav-item" data-view="albums" type="button" title="自定义虚拟相册">
+          <span class="nav-ico" data-icon="book-image" data-size="17"></span>
+          <span class="nav-label">相册</span>
+        </button>
+        <button class="nav-item" data-view="people" type="button" title="本地人脸聚类人物相册">
+          <span class="nav-ico" data-icon="users" data-size="17"></span>
+          <span class="nav-label">人物</span>
+        </button>
+        <button class="nav-item" data-view="map" type="button" title="照片拍摄足迹地图">
+          <span class="nav-ico" data-icon="map-pin" data-size="17"></span>
+          <span class="nav-label">地图</span>
+        </button>
+        <button class="nav-item" data-view="smart" type="button" title="AI 智能视觉分类">
+          <span class="nav-ico" data-icon="layout-grid" data-size="17"></span>
+          <span class="nav-label">智能分类</span>
+        </button>
+
+        <div class="nav-group-sep" aria-hidden="true"></div>
+
+        <button class="nav-item" data-view="ai_duplicates" type="button" title="检查重复与高度相似照片">
+          <span class="nav-ico" data-icon="copy-check" data-size="17"></span>
+          <span class="nav-label">检查重复</span>
+        </button>
+        <button class="nav-item" data-view="trash" type="button" title="回收站">
+          <span class="nav-ico" data-icon="trash-2" data-size="17"></span>
+          <span class="nav-label">回收站</span>
+          <span class="tab-badge hidden mono" id="nav-trash-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="nav-footer">
+        <button class="nav-util-btn" id="btn-lucky" type="button" title="随机抽取一套进入阅读">
+          <span class="nav-ico" data-icon="sparkles" data-size="16"></span>
+          <span class="nav-util-label">手气不错</span>
+        </button>
+        <button class="nav-util-btn" id="btn-open-settings" type="button" title="系统设置（图库 / 浏览偏好 / 缓存性能 / 任务 / 智能识别）">
+          <span class="nav-ico" data-icon="settings" data-size="16"></span>
+          <span class="nav-util-label">系统设置</span>
+        </button>
+        <button class="scan-card" id="btn-global-scan" type="button" title="点击查看扫描任务队列与后台进度">
+          <div class="scan-card-top">
+            <span class="scan-dot-slot"><span class="scan-dot"></span></span>
+            <span class="scan-label" id="scan-label">就绪</span>
+          </div>
+          <div class="scan-card-sub mono" id="rail-stats">--</div>
+        </button>
+        <button class="nav-util-btn nav-collapse-btn" id="btn-collapse-nav" type="button" title="收起为图标栏" aria-label="收起左侧导航栏">
+          <span class="nav-ico nav-collapse-ico" data-icon="panel-left-close" data-size="16"></span>
+          <span class="nav-util-label">收起侧栏</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE COLUMN -->
+    <div class="app-main" id="app-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-only" id="btn-toggle-nav" type="button" title="展开/收起左侧导航栏" aria-label="展开或收起左侧导航栏">
+            <span data-icon="panel-left" data-size="17"></span>
+          </button>
+          <button class="icon-btn" id="btn-toggle-tree" type="button" title="展开/收起文件夹目录树" aria-label="切换目录树">
+            <span data-icon="folder-tree" data-size="17"></span>
+          </button>
+        </div>
+
+        <div class="topbar-center">
+          <div class="search-shell" id="search-shell">
+            <span class="search-icon" data-icon="search" data-size="15"></span>
+            <input type="search" id="global-search" class="search-input" placeholder="搜索目录、文件名或标签…" autocomplete="off" />
+            <button class="search-mode-btn" id="btn-search-mode" type="button" title="切换搜索模式：文件名 / AI 以文搜图">
+              <span data-icon="sparkles" data-size="12"></span>
+              <span id="search-mode-lbl">文件名</span>
+            </button>
+            <kbd class="search-kbd">Ctrl K</kbd>
+            <div class="search-popover hidden" id="search-popover"></div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <button class="btn btn-sm hidden" id="btn-account-pill" type="button" title="当前登录账号 / 退出登录">
+            <span data-icon="user" data-size="14"></span>
+            <span id="account-pill-lbl">账号</span>
+          </button>
+          <button class="btn btn-sm" id="btn-theme-quick" type="button" title="切换浅色 / 深色主题（更多外观选项见系统设置）">
+            <span class="theme-quick-ico" data-icon="sun" data-size="15"></span>
+            <span id="theme-quick-lbl">浅色</span>
+          </button>
+        </div>
+        <div class="topbar-scan-bar hidden" id="topbar-scan-bar" aria-hidden="true">
+          <div class="topbar-scan-bar-fill"></div>
+        </div>
+      </header>
+
+      <div class="workspace" id="workspace">
+        <!-- SECONDARY FOLDER TREE (ONLY IN 'browse' VIEW) -->
+        <div class="tree-backdrop hidden" id="tree-backdrop"></div>
+        <aside class="tree-rail" id="tree-rail" aria-label="文件夹目录树">
+          <div class="tree-rail-inner">
+            <div class="tree-rail-head">
+              <span class="rail-title">目录索引</span>
+              <div class="tree-rail-head-right">
+                <span class="rail-stats mono" id="tree-dir-count">--</span>
+                <button class="icon-btn-sm" id="btn-tree-locate" type="button" title="定位到当前打开目录" aria-label="定位到当前打开目录">
+                  <span data-icon="locate-fixed" data-size="14"></span>
+                </button>
+                <button class="icon-btn-sm" id="btn-tree-collapse-branch" type="button" title="折叠当前目录分支" aria-label="折叠当前目录分支">
+                  <span data-icon="folder-minus" data-size="14"></span>
+                </button>
+                <button class="icon-btn-sm" id="btn-tree-collapse-all" type="button" title="收起全部目录" aria-label="收起全部目录">
+                  <span data-icon="chevrons-down-up" data-size="14"></span>
+                </button>
+              </div>
+            </div>
+            <div class="tree-filter-wrap">
+              <input type="text" id="tree-filter" class="tree-filter-input" placeholder="筛选已展开目录…" />
+              <div class="tree-sort-row">
+                <select class="tree-sort-select" id="tree-sort-select" aria-label="目录列表排序">
+                  <option value="name">按名称自然排序</option>
+                  <option value="mtime">按更新时间</option>
+                  <option value="count">按媒体数量</option>
+                  <option value="size">按占用体积</option>
+                </select>
+                <button class="icon-btn-sm" id="btn-tree-sort-order" type="button" title="切换目录升序/降序" aria-label="切换目录升序/降序">
+                  <span data-icon="arrow-up" data-size="13"></span>
+                </button>
+              </div>
+            </div>
+            <div class="tree-sticky-bar hidden" id="tree-sticky-bar">
+              <button class="tree-sticky-jump" id="btn-tree-sticky-jump" type="button" title="跳转到此父目录">
+                <span data-icon="folder-open" data-size="13"></span>
+                <span class="tree-sticky-name" id="tree-sticky-name"></span>
+              </button>
+              <button class="tree-sticky-fold" id="btn-tree-sticky-fold" type="button" title="折叠此展开目录">折叠</button>
+            </div>
+            <div class="tree-scroll" id="tree-root"></div>
+            <button class="tree-top-fab hidden" id="btn-tree-top" type="button" title="目录树回到顶部" aria-label="目录树回到顶部">
+              <span data-icon="arrow-up-to-line" data-size="14"></span>
+            </button>
+          </div>
+          <div class="tree-resizer" id="tree-resizer" title="左右拖动调整目录树宽度（双击恢复默认）"></div>
+        </aside>
+
+        <div class="stage-wrap">
+          <!-- STICKY FOLDER BREADCRUMB BAR (ONLY IN 'browse' VIEW) -->
+          <div class="folder-nav-bar" id="folder-nav-bar">
+            <button class="btn btn-sm folder-up-btn" id="btn-dir-up" type="button" title="返回上一级目录">
+              <span data-icon="corner-left-up" data-size="14"></span>
+              <span>返回上级</span>
+            </button>
+            <div class="sibling-mini-group hidden" id="sibling-mini-group" role="group" aria-label="同级目录切换">
+              <div class="sibling-mini-wrap">
+                <button class="btn btn-sm sibling-mini-btn" id="btn-dir-prev" type="button" disabled title="上一同级目录（快捷键 [）">
+                  <span data-icon="chevron-left" data-size="14"></span>
+                  <span class="sibling-btn-label">上一目录</span>
+                </button>
+                <div class="sibling-hover-card hidden" id="prev-hover-card"></div>
+              </div>
+              <div class="sibling-mini-wrap">
+                <button class="btn btn-sm sibling-mini-btn" id="btn-dir-next" type="button" disabled title="下一同级目录（快捷键 ]）">
+                  <span class="sibling-btn-label">下一目录</span>
+                  <span data-icon="chevron-right" data-size="14"></span>
+                </button>
+                <div class="sibling-hover-card hidden" id="next-hover-card"></div>
+              </div>
+            </div>
+            <nav class="breadcrumbs" id="breadcrumbs" aria-label="文件夹路径导航"></nav>
+            <span class="folder-nav-count mono" id="folder-nav-count"></span>
+          </div>
+
+          <main class="stage" id="stage">
+            <!-- EDITORIAL HEADER -->
+            <section class="editorial-head" id="editorial-head">
+              <div class="title-row">
+                <div class="title-block">
+                  <div class="title-heading-row">
+                    <h1 class="page-title" id="page-title">全部图库</h1>
+                    <button class="title-inline-btn hidden" id="btn-dir-rename" type="button" title="重命名文件夹" aria-label="重命名文件夹"><span data-icon="pencil" data-size="15"></span></button>
+                    <button class="title-inline-btn hidden" id="btn-dir-fav" type="button" title="收藏目录 (F)" aria-label="收藏目录"><span class="fav-ico" data-icon="heart" data-size="15"></span></button>
+                    <button class="title-inline-btn hidden" id="btn-album-rename" type="button" title="重命名相册" aria-label="重命名相册"><span data-icon="pencil" data-size="15"></span></button>
+                    <button class="title-inline-btn hidden" id="btn-person-rename" type="button" title="重命名人物" aria-label="重命名人物"><span data-icon="pencil" data-size="15"></span></button>
+                  </div>
+                  <p class="page-meta mono" id="page-meta">正在载入索引…</p>
+                </div>
+
+                <div class="head-quick-actions" id="dir-actions">
+                  <button class="btn btn-sm btn-primary hidden" id="btn-open-reader" type="button" title="画册竖向连看 (R)"><span data-icon="rows-3" data-size="14"></span><span>竖向连看</span></button>
+                  <button class="btn btn-sm" id="btn-select-mode" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm hidden" id="btn-dir-album" type="button" title="将整个当前目录虚拟加入相册（不复制文件）"><span data-icon="image-plus" data-size="14"></span><span>加入相册</span></button>
+                  <button class="btn btn-sm" id="btn-scan-dir" type="button" title="快速增量扫描（根目录为全库增量扫描，子目录为局部秒扫，均不排队）"><span data-icon="refresh-cw" data-size="14"></span><span id="btn-scan-dir-lbl">扫描本目录</span></button>
+                  <div class="dir-more-anchor hidden" id="dir-more-anchor">
+                    <button class="btn btn-sm icon-only-btn" id="btn-dir-more" type="button" title="更多目录操作" aria-label="更多目录操作"><span data-icon="more-horizontal" data-size="15"></span></button>
+                    <div class="dir-overflow-menu hidden" id="dir-more-menu">
+                      <button class="menu-item" id="btn-dir-ai" type="button" title="插队优先对此文件夹执行 AI 智能识别"><span data-icon="sparkles" data-size="14"></span><span>优先 AI 识别此目录</span></button>
+                      <div class="menu-sep" id="dir-more-sep"></div>
+                      <button class="menu-item menu-item-danger" id="btn-dir-trash" type="button"><span data-icon="trash-2" data-size="14"></span><span>移到回收站</span></button>
+                    </div>
+                  </div>
+                </div>
+                <div class="head-quick-actions hidden" id="timeline-actions">
+                  <button class="btn btn-sm hidden" id="btn-clear-day" type="button"><span data-icon="x" data-size="14"></span><span>清除日期筛选</span></button>
+                  <button class="btn btn-sm" id="btn-tl-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="favorites-actions">
+                  <button class="btn btn-sm hidden" id="btn-favs-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm" id="btn-favs-refresh" type="button" title="刷新收藏列表"><span data-icon="refresh-cw" data-size="14"></span><span>刷新</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="albums-actions">
+                  <button class="btn btn-sm btn-primary" id="btn-new-album" type="button"><span data-icon="plus" data-size="14"></span><span>新建相册</span></button>
+                  <button class="btn btn-sm hidden" id="btn-album-back" type="button"><span data-icon="arrow-left" data-size="14"></span><span>返回相册列表</span></button>
+                  <button class="btn btn-sm btn-primary hidden" id="btn-album-add-dir" type="button" title="从图库选择整个文件夹虚拟导入本相册（不占额外空间）"><span data-icon="folder-plus" data-size="14"></span><span>导入文件夹</span></button>
+                  <button class="btn btn-sm hidden" id="btn-album-sources" type="button" title="查看、筛选、同步或移除聚合到本相册的来源文件夹"><span data-icon="layers" data-size="14"></span><span id="btn-album-sources-lbl">来源管理</span></button>
+                  <button class="btn btn-sm hidden" id="btn-album-reader" type="button" title="竖向连看本相册"><span data-icon="rows-3" data-size="14"></span><span>竖向连看</span></button>
+                  <button class="btn btn-sm hidden" id="btn-album-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm btn-danger-soft hidden" id="btn-album-delete" type="button"><span data-icon="trash-2" data-size="14"></span><span>删除相册</span></button>
+                  <button class="btn btn-sm" id="btn-albums-refresh" type="button" title="刷新相册列表"><span data-icon="refresh-cw" data-size="14"></span><span>刷新</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="smart-actions">
+                  <button class="btn btn-sm hidden" id="btn-smart-back" type="button"><span data-icon="arrow-left" data-size="14"></span><span>返回智能分类</span></button>
+                  <button class="btn btn-sm hidden" id="btn-smart-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm" id="btn-smart-refresh" type="button" title="刷新智能分类"><span data-icon="refresh-cw" data-size="14"></span><span>刷新</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="dup-actions">
+                  <button class="btn btn-sm" id="btn-dup-refresh" type="button" title="重新扫描重复照片"><span data-icon="refresh-cw" data-size="14"></span><span>重新检查</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="trash-actions">
+                  <button class="btn btn-sm btn-danger-soft" id="btn-trash-empty" type="button"><span data-icon="trash-2" data-size="14"></span><span>清空回收站</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="ai-results-actions">
+                  <button class="btn btn-sm" id="btn-ai-back" type="button"><span data-icon="arrow-left" data-size="14"></span><span>返回</span></button>
+                  <button class="btn btn-sm" id="btn-ai-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="map-actions">
+                  <button class="btn btn-sm hidden" id="btn-map-clear-filter" type="button"><span data-icon="x" data-size="14"></span><span>显示全部足迹</span></button>
+                  <button class="btn btn-sm" id="btn-map-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm" id="btn-map-index" type="button" title="扫描尚未检查的存量照片与视频中的 GPS 坐标"><span data-icon="map-pin" data-size="14"></span><span id="btn-map-index-lbl">解析存量 GPS</span></button>
+                  <button class="btn btn-sm" id="btn-map-refresh" type="button"><span data-icon="refresh-cw" data-size="14"></span><span>刷新</span></button>
+                </div>
+                <div class="head-quick-actions hidden" id="people-actions">
+                  <button class="btn btn-sm hidden" id="btn-person-back" type="button"><span data-icon="arrow-left" data-size="14"></span><span>返回人物列表</span></button>
+                  <button class="btn btn-sm hidden" id="btn-person-select" type="button"><span data-icon="check-square" data-size="14"></span><span>多选</span></button>
+                  <button class="btn btn-sm hidden" id="btn-people-merge-mode" type="button"><span data-icon="merge" data-size="14"></span><span>合并人物</span></button>
+                  <button class="btn btn-sm btn-primary hidden" id="btn-people-merge-confirm" type="button"><span data-icon="check" data-size="14"></span><span>确认合并</span></button>
+                  <button class="btn btn-sm hidden" id="btn-people-merge-cancel" type="button"><span>取消</span></button>
+                  <button class="btn btn-sm" id="btn-people-refresh" type="button"><span data-icon="refresh-cw" data-size="14"></span><span>刷新</span></button>
+                </div>
+              </div>
+
+              <div class="controls-bar">
+                <div class="toolbar-controls" id="browse-controls">
+                  <div class="seg-group" id="cover-style-group">
+                    <button class="seg-btn active" data-cover-style="single" type="button">单图画报</button>
+                    <button class="seg-btn" data-cover-style="collage" type="button">三图拼贴</button>
+                  </div>
+                  <div class="seg-group" id="media-kind-group">
+                    <button class="seg-btn active" data-kind="all" type="button">全部</button>
+                    <button class="seg-btn" data-kind="image" type="button">仅图片</button>
+                    <button class="seg-btn" data-kind="video" type="button">仅视频</button>
+                    <button class="seg-btn" data-kind="live" type="button">实况</button>
+                  </div>
+                  <div class="sort-wrap" id="sort-wrap">
+                    <select class="select-sm" id="sort-select" aria-label="排序字段">
+                      <option value="name">按名称自然排序</option>
+                      <option value="mtime">按更新时间</option>
+                      <option value="count">按媒体数量</option>
+                      <option value="size">按占用体积</option>
+                    </select>
+                    <button class="btn btn-sm icon-only-btn" id="btn-sort-order" type="button" title="切换升序/降序">
+                      <span data-icon="arrow-up" data-size="14"></span>
+                    </button>
+                  </div>
+                </div>
+                <div class="toolbar-controls hidden" id="subtabs-bar"></div>
+                <div class="grid-size-control" id="grid-size-control" title="调节缩略图卡片大小（双击滑块恢复默认）">
+                  <button class="icon-btn-sm" id="btn-grid-smaller" type="button" title="缩小卡片" aria-label="缩小卡片">
+                    <span data-icon="zoom-out" data-size="14"></span>
+                  </button>
+                  <input type="range" class="grid-size-slider" id="grid-size-slider" min="120" max="380" step="10" value="180" aria-label="缩略图卡片大小" />
+                  <button class="icon-btn-sm" id="btn-grid-larger" type="button" title="放大卡片" aria-label="放大卡片">
+                    <span data-icon="zoom-in" data-size="14"></span>
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="album-sources-bar hidden" id="album-sources-bar" aria-label="相册来源文件夹"></section>
+
+            <div class="preview-stage" id="preview-stage">
+              <!-- SUB-DIRECTORIES / ALBUMS COVER WALL -->
+              <section class="gallery-section hidden" id="dirs-section">
+                <div class="section-label-row">
+                  <h2 class="section-label" id="dirs-section-title">下级画册</h2>
+                  <span class="section-count mono" id="dirs-section-count">0</span>
+                </div>
+                <div class="dir-grid" id="dir-grid"></div>
+              </section>
+
+              <!-- MEDIA PHOTOBOOK GRID -->
+              <section class="gallery-section hidden" id="media-section">
+                <div class="section-label-row">
+                  <h2 class="section-label" id="media-section-title">当前目录作品</h2>
+                  <span class="section-count mono" id="media-section-count">0</span>
+                </div>
+                <div class="media-grid" id="media-grid"></div>
+              </section>
+            </div>
+
+            <!-- MAP FOOTPRINTS VIEW CONTAINER -->
+            <section class="map-section hidden" id="map-section">
+              <div class="map-stage-card">
+                <div class="map-canvas-wrap" id="map-canvas-wrap">
+                  <canvas class="map-canvas" id="map-canvas"></canvas>
+                  <div class="map-overlay-top">
+                    <span class="map-stat-pill mono" id="map-stat-pill">0 处地点 · 0 项带位置照片</span>
+                    <div class="map-zoom-group">
+                      <select class="map-source-select" id="map-source-select" aria-label="地图底图源">
+                        <option value="auto">自动优选地图</option>
+                        <option value="carto">Carto</option>
+                        <option value="arcgis">ArcGIS</option>
+                        <option value="osm">OpenStreetMap</option>
+                        <option value="amap">高德地图 (AMap)</option>
+                        <option value="amap_sat">高德卫星 (AMap Sat)</option>
+                        <option value="offline">离线轮廓</option>
+                      </select>
+                      <button class="icon-btn-sm" id="btn-map-zoom-in" type="button" title="放大地图">+</button>
+                      <button class="icon-btn-sm" id="btn-map-zoom-out" type="button" title="缩小地图">−</button>
+                      <button class="map-ctrl-btn" id="btn-map-reset" type="button" title="重置视角">重置</button>
+                    </div>
+                  </div>
+                  <div class="map-hover-tip hidden" id="map-hover-tip"></div>
+                </div>
+                <div class="map-cities-bar" id="map-cities"></div>
+              </div>
+            </section>
+
+            <!-- PEOPLE WALL VIEW CONTAINER -->
+            <section class="people-section hidden" id="people-section">
+              <div class="people-banner hidden" id="people-setup-banner">
+                <span>尚未启用本地人脸识别？可在「系统设置 → 智能识别」一键下载 ~15 MB 人脸模型并扫描图库。</span>
+                <button class="btn btn-xs btn-primary" id="btn-people-go-settings" type="button">前往设置</button>
+              </div>
+              <div class="people-grid" id="people-grid"></div>
+            </section>
+
+            <!-- TIMELINE VIEW CONTAINER -->
+            <section class="timeline-shell hidden" id="timeline-section">
+              <div class="timeline-groups" id="timeline-groups"></div>
+              <aside class="timeline-scrubber" id="timeline-scrubber" aria-label="月份快速跳转"></aside>
+            </section>
+
+            <!-- TRASH VIEW CONTAINER -->
+            <section class="trash-section hidden" id="trash-section">
+              <div class="trash-notice">
+                移入回收站的项目保留 <strong>30 天</strong>（同盘原子操作，不占用额外空间且保留硬链接安全）；到期自动清理，或手动一键还原。
+              </div>
+              <div class="trash-list" id="trash-list"></div>
+            </section>
+
+            <!-- AI DUPLICATES VIEW CONTAINER -->
+            <section class="duplicates-section hidden" id="duplicates-section">
+              <div class="dup-groups" id="dup-groups"></div>
+            </section>
+
+            <!-- EMPTY STATE -->
+            <div class="empty-state hidden" id="empty-state">
+              <p class="empty-title" id="empty-title">暂无内容</p>
+              <p class="empty-desc" id="empty-desc"></p>
+            </div>
+
+            <nav class="sibling-footer hidden" id="sibling-nav-footer" aria-label="上下相邻目录切换"></nav>
+            <div class="scroll-sentinel" id="scroll-sentinel"></div>
+          </main>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <button class="scroll-top-fab hidden" id="btn-scroll-top" type="button" title="回到顶部" aria-label="回到顶部">
+    <span data-icon="arrow-up" data-size="17"></span>
+  </button>
+
+  <!-- FLOATING BATCH MULTI-SELECT ACTION BAR -->
+  <div class="batch-bar hidden" id="batch-bar">
+    <span class="batch-count mono" id="batch-count">已选 0 项</span>
+    <button class="btn btn-xs" id="batch-select-all" type="button">全选当前</button>
+    <button class="btn btn-xs" id="batch-add-album" type="button"><span data-icon="plus" data-size="13"></span>加入相册</button>
+    <button class="btn btn-xs hidden" id="batch-remove-album" type="button" title="仅从当前相册移出，不删除硬盘原文件"><span data-icon="x" data-size="13"></span>移出相册</button>
+    <button class="btn btn-xs" id="batch-move" type="button"><span data-icon="folder-input" data-size="13"></span>移动到</button>
+    <button class="btn btn-xs" id="batch-copy" type="button"><span data-icon="copy" data-size="13"></span>复制到</button>
+    <button class="btn btn-xs btn-danger" id="batch-trash" type="button"><span data-icon="trash-2" data-size="13"></span>移到回收站</button>
+    <button class="btn btn-xs btn-ghost" id="batch-cancel" type="button">退出多选</button>
+  </div>
+
+  <!-- VIEWER 1: FLOATING HUD + WINDOWED HDR SAFE + ADAPTIVE STRIPS + REFLOW DRAWER -->
+  <div class="lightbox hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="全屏看图器">
+    <div class="slideshow-track hidden" id="slideshow-track"><div class="slideshow-fill" id="slideshow-fill"></div></div>
+
+    <div class="lb-body" id="lb-body">
+      <div class="lb-stage-col" id="lb-stage-col">
+        <!-- Full-bleed Media Stage with floating top HUD & floating bottom video controls -->
+        <div class="lb-stage" id="lb-stage">
+          <div class="lb-hud-top" id="lb-hud-top">
+            <div class="lb-hud-left">
+              <button class="lb-icon-btn" id="lb-close" type="button" title="返回 (Esc)">
+                <span data-icon="arrow-left" data-size="18"></span>
+              </button>
+              <span class="lb-counter mono" id="lb-counter">1 / 1</span>
+              <button class="lb-live-btn hidden" id="lb-live-btn" type="button" title="播放动态实况照片（长按画面或按 L）">
+                <span data-icon="live-photo" data-size="14"></span>
+                <span>LIVE</span>
+              </button>
+              <span class="lb-loading-pill hidden" id="lb-loading-pill">加载高清图…</span>
+              <span class="lb-slideshow-pill hidden" id="lb-slideshow-pill">幻灯片播放中 · 点此暂停</span>
+            </div>
+
+            <div class="lb-hud-right">
+              <button class="lb-orig-btn hidden mono" id="lb-orig-btn" type="button" title="切换查看无损原图（放大超过 1.35x 也会自动加载原图）">查看原图</button>
+              <button class="lb-icon-btn" id="lb-fullscreen-btn" type="button" title="全屏 (视频回车 / F11)">
+                <span data-icon="maximize" data-size="17"></span>
+              </button>
+              <div class="lb-strip-group" id="lb-strip-group" role="group" aria-label="缩略图预览位置">
+                <button class="lb-strip-pos-btn" data-strip-pos="left" type="button" title="左侧悬浮预览（再点隐藏 · 快捷键 P）" aria-label="左侧预览" aria-pressed="false">
+                  <span data-icon="panel-left" data-size="15"></span>
+                </button>
+                <button class="lb-strip-pos-btn" data-strip-pos="bottom" type="button" title="底部悬浮预览（再点隐藏 · 快捷键 P）" aria-label="底部预览" aria-pressed="false">
+                  <span data-icon="panel-bottom" data-size="15"></span>
+                </button>
+                <button class="lb-strip-pos-btn" data-strip-pos="right" type="button" title="右侧悬浮预览（再点隐藏 · 快捷键 P）" aria-label="右侧预览" aria-pressed="false">
+                  <span data-icon="panel-right" data-size="15"></span>
+                </button>
+              </div>
+              <button class="lb-icon-btn" id="lb-fav-btn" type="button" title="收藏 (F)">
+                <span data-icon="star" data-size="17"></span>
+              </button>
+              <button class="lb-icon-btn" id="lb-zoom-btn" type="button" title="放大 / 还原 (双击)">
+                <span data-icon="zoom-in" data-size="17"></span>
+              </button>
+              <button class="lb-icon-btn" id="lb-album-btn" type="button" title="添加到相册">
+                <span data-icon="image-plus" data-size="17"></span>
+              </button>
+              <button class="lb-icon-btn" id="lb-trash-btn" type="button" title="移到回收站 (Del)">
+                <span data-icon="trash-2" data-size="17"></span>
+              </button>
+              <button class="lb-icon-btn" id="lb-info-btn" type="button" title="详情信息与路径跳转 (I)">
+                <span data-icon="info" data-size="17"></span>
+              </button>
+              <div class="lb-more-anchor">
+                <button class="lb-icon-btn" id="lb-more-btn" type="button" title="更多操作">
+                  <span data-icon="more-horizontal" data-size="17"></span>
+                </button>
+                <div class="lb-overflow-menu hidden" id="lb-overflow-menu">
+                  <a class="menu-item" id="menu-download" href="#" download><span data-icon="download" data-size="15"></span><span>下载原文件</span></a>
+                  <button class="menu-item" id="menu-slideshow" type="button"><span data-icon="play" data-size="15"></span><span>播放幻灯片</span></button>
+                  <button class="menu-item" id="menu-reader" type="button"><span data-icon="rows-3" data-size="15"></span><span>画册竖向连看</span></button>
+                  <button class="menu-item" id="menu-same-day" type="button"><span data-icon="calendar" data-size="15"></span><span>查看当天照片</span></button>
+                  <button class="menu-item" id="menu-set-cover" type="button"><span data-icon="star" data-size="15"></span><span>设为当前目录封面</span></button>
+                  <div class="menu-sep"></div>
+                  <button class="menu-item" id="menu-move" type="button"><span data-icon="folder-input" data-size="15"></span><span>移动到…</span></button>
+                  <button class="menu-item" id="menu-copy" type="button"><span data-icon="copy" data-size="15"></span><span>复制到…</span></button>
+                  <div class="menu-sep"></div>
+                  <button class="menu-item" id="menu-refresh-thumb" type="button"><span data-icon="refresh-cw" data-size="15"></span><span>刷新缩略图</span></button>
+                  <button class="menu-item hidden" id="menu-transcode" type="button"><span data-icon="sliders-horizontal" data-size="15"></span><span>切换兼容转码</span></button>
+                  <button class="menu-item" id="menu-fit-toggle" type="button"><span data-icon="maximize-2" data-size="15"></span><span id="menu-fit-lbl">切换 1:1 原始像素</span></button>
+                  <button class="menu-item" id="menu-bg-toggle" type="button"><span data-icon="sun" data-size="15"></span><span>切换画纸浅底 / 纯黑</span></button>
+                  <button class="menu-item" id="menu-similar" type="button"><span data-icon="scan-search" data-size="15"></span><span>搜索相似照片</span></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <button class="lb-nav lb-prev" id="lb-prev" type="button" aria-label="上一项">
+            <span data-icon="chevron-left" data-size="22"></span>
+          </button>
+          <div class="lb-media-wrap" id="lb-media-wrap">
+            <img class="lb-img hidden" id="lb-img" alt="" draggable="false" />
+            <video class="lb-live-video hidden" id="lb-live-video" playsinline preload="none"></video>
+            <video class="lb-video hidden" id="lb-video" playsinline preload="metadata"></video>
+          </div>
+          <button class="vp-center-play hidden" id="vp-center-play" type="button" aria-label="播放视频" title="播放视频 (Space)">
+            <span data-icon="play" data-size="28" data-cls="icon-filled"></span>
+          </button>
+          <div class="vp-osd hidden" id="vp-osd"></div>
+          <button class="lb-nav lb-next" id="lb-next" type="button" aria-label="下一项">
+            <span data-icon="chevron-right" data-size="22"></span>
+          </button>
+
+          <!-- Floating Custom Video Player Control Bar at bottom edge of stage -->
+          <div class="lb-video-bar hidden" id="lb-video-bar">
+            <div class="vp-progress-wrap" id="vp-progress-wrap">
+              <div class="vp-hover-tip mono hidden" id="vp-hover-tip">00:00</div>
+              <div class="vp-track">
+                <div class="vp-buffered" id="vp-buffered"></div>
+                <div class="vp-played" id="vp-played"></div>
+                <div class="vp-thumb" id="vp-thumb"></div>
+              </div>
+            </div>
+            <div class="vp-controls-row">
+              <div class="vp-left">
+                <button class="vp-btn" id="vp-play-btn" type="button" title="播放 / 暂停 (Space)">
+                  <span data-icon="play" data-size="16"></span>
+                </button>
+                <span class="vp-time mono" id="vp-time">00:00 / 00:00</span>
+              </div>
+              <div class="vp-right">
+                <div class="vp-pop-anchor">
+                  <button class="vp-text-btn mono" id="vp-speed-btn" type="button" title="播放倍速（播放后长按 → 可 3.0x 快进）">1.0x</button>
+                  <div class="vp-popover hidden" id="vp-speed-menu">
+                    <button class="vp-pop-item" data-rate="0.5" type="button">0.5x</button>
+                    <button class="vp-pop-item" data-rate="1" type="button">1.0x 正常</button>
+                    <button class="vp-pop-item" data-rate="1.25" type="button">1.25x</button>
+                    <button class="vp-pop-item" data-rate="1.5" type="button">1.5x</button>
+                    <button class="vp-pop-item" data-rate="2" type="button">2.0x</button>
+                    <button class="vp-pop-item" data-rate="3" type="button">3.0x</button>
+                  </div>
+                </div>
+                <span class="vp-res-tag mono hidden" id="vp-res-badge">1080p</span>
+                <label class="vp-autonext-toggle" title="视频播放结束后自动切换到下一项">
+                  <span class="vp-toggle-label">自动连播</span>
+                  <input type="checkbox" id="vp-autonext" />
+                  <span class="vp-switch"></span>
+                </label>
+                <div class="vp-vol-group">
+                  <button class="vp-btn" id="vp-vol-btn" type="button" title="静音 (M)">
+                    <span data-icon="volume-2" data-size="16"></span>
+                  </button>
+                  <input type="range" class="vp-vol-slider" id="vp-vol-slider" min="0" max="1" step="0.02" value="1" aria-label="音量" />
+                </div>
+                <button class="vp-btn" id="vp-pip-btn" type="button" title="画中画 (PiP)">
+                  <span data-icon="picture-in-picture-2" data-size="16"></span>
+                </button>
+                <div class="vp-pop-anchor">
+                  <button class="vp-btn" id="vp-settings-btn" type="button" title="播放选项（画质 / 兼容转码 / 单曲循环）">
+                    <span data-icon="settings" data-size="16"></span>
+                  </button>
+                  <div class="vp-popover vp-settings-pop hidden" id="vp-settings-menu">
+                    <button class="vp-pop-item active" id="vp-mode-native" type="button">原画直出（Chrome HDR）</button>
+                    <button class="vp-pop-item" id="vp-mode-transcode" type="button">兼容转码 (H.264 1080p)</button>
+                    <div class="vp-pop-sep"></div>
+                    <button class="vp-pop-item" id="vp-loop-btn" type="button">单视频循环：关</button>
+                  </div>
+                </div>
+                <button class="vp-btn" id="vp-fs-btn" type="button" title="全屏 (Enter)">
+                  <span data-icon="maximize" data-size="16"></span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Boundary Folder Jump Prompt (clickable or confirm with 2nd arrow press) -->
+          <div class="lb-edge-prompt hidden" id="lb-edge-prompt" role="status" aria-live="polite"></div>
+
+          <!-- Floating Transparent Preview Strip (bottom / left / right; avoids HUD & nav arrows) -->
+          <div class="lb-strip hidden" id="lb-strip" aria-label="缩略图预览条"></div>
+        </div>
+      </div>
+
+      <!-- Right-Side Auto-Reflow Info Drawer (ⓘ) -->
+      <aside class="lb-info-drawer" id="lb-info-drawer" aria-hidden="true">
+        <div class="drawer-inner">
+          <div class="drawer-head">
+            <strong>详细信息</strong>
+            <button class="icon-btn-sm" id="drawer-close" type="button" title="收起信息栏">
+              <span data-icon="x" data-size="15"></span>
+            </button>
+          </div>
+          <div class="drawer-scroll">
+            <div class="drawer-block">
+              <div class="drawer-date" id="info-date">--</div>
+              <div class="drawer-sub mono" id="info-time">--</div>
+            </div>
+
+            <div class="drawer-block">
+              <div class="drawer-label-row">
+                <span class="drawer-label">文件名</span>
+                <button class="link-btn" id="btn-info-rename" type="button">
+                  <span data-icon="pencil" data-size="12"></span>
+                  <span>重命名</span>
+                </button>
+              </div>
+              <div class="drawer-filename mono" id="info-filename">--</div>
+              <div class="drawer-inline-rename hidden" id="info-rename-row">
+                <input type="text" class="input-sm mono" id="info-rename-input" />
+                <button class="btn btn-xs btn-primary" id="info-rename-save" type="button">保存</button>
+                <button class="btn btn-xs" id="info-rename-cancel" type="button">取消</button>
+              </div>
+              <div class="drawer-specs mono" id="info-specs">--</div>
+            </div>
+
+            <div class="drawer-block">
+              <div class="drawer-label">文件路径（点击任意层级直达该文件夹）</div>
+              <div class="drawer-path-links" id="info-path-links"></div>
+            </div>
+
+            <div class="drawer-block">
+              <div class="drawer-label-row">
+                <span class="drawer-label">EXIF / 媒体详细信息</span>
+                <button class="link-btn" id="btn-load-exif" type="button">展开查看</button>
+              </div>
+              <div class="drawer-exif hidden" id="info-exif-box"></div>
+            </div>
+
+            <div class="drawer-block hidden" id="info-location-block">
+              <div class="drawer-label-row">
+                <span class="drawer-label">拍摄位置</span>
+                <button class="link-btn" id="btn-info-jump-map" type="button">在地图中查看</button>
+              </div>
+              <div class="info-loc-text mono" id="info-loc-text">--</div>
+            </div>
+
+            <div class="drawer-block hidden" id="info-faces-block">
+              <div class="drawer-label">画面人物</div>
+              <div class="info-faces-list" id="info-faces-list"></div>
+            </div>
+
+            <div class="drawer-block">
+              <div class="drawer-label-row">
+                <span class="drawer-label">智能检索</span>
+              </div>
+              <button class="btn btn-sm" id="btn-info-similar" type="button">
+                <span data-icon="scan-search" data-size="14"></span>
+                <span>搜索全库相似照片</span>
+              </button>
+            </div>
+
+            <div class="drawer-block">
+              <div class="drawer-label">标签</div>
+              <div class="tags-wrap" id="info-tags-list"></div>
+              <form class="tag-add-form" id="tag-add-form">
+                <input type="text" class="input-sm" id="tag-add-input" placeholder="输入标签按回车添加…" />
+                <button class="btn btn-xs" type="submit">添加</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- VIEWER 2: SEAMLESS VERTICAL COMIC / PHOTOBOOK READER -->
+  <div class="reader hidden" id="reader" role="dialog" aria-modal="true" aria-label="画册竖向连看">
+    <div class="reader-topbar">
+      <div class="reader-left">
+        <button class="btn btn-sm" id="reader-close" type="button"><span data-icon="arrow-left" data-size="14"></span><span>返回画册</span></button>
+        <strong class="reader-title" id="reader-title">画册连看</strong>
+        <span class="reader-counter mono" id="reader-counter">1 / 1</span>
+      </div>
+      <div class="reader-right">
+        <div class="seg-group" id="reader-width-group">
+          <button class="seg-btn" data-width="720px" type="button">720</button>
+          <button class="seg-btn active" data-width="960px" type="button">960</button>
+          <button class="seg-btn" data-width="1200px" type="button">1200</button>
+          <button class="seg-btn" data-width="100%" type="button">满屏</button>
+        </div>
+        <button class="btn btn-sm" id="reader-gap-btn" type="button">画报留白</button>
+        <button class="btn btn-sm" id="reader-to-lb" type="button">切回单图</button>
+        <button class="btn btn-sm" id="reader-top-btn" type="button">回顶部</button>
+      </div>
+    </div>
+    <div class="reader-scroll" id="reader-scroll">
+      <div class="reader-stream" id="reader-stream"></div>
+      <div class="reader-end" id="reader-end"></div>
+    </div>
+  </div>
+
+  <!-- FULLSCREEN FLOATING SETTINGS PAGE -->
+  <div class="settings-overlay hidden" id="settings-overlay" role="dialog" aria-modal="true" aria-label="系统设置">
+    <div class="settings-sheet">
+      <aside class="settings-sidebar">
+        <div class="settings-side-head">
+          <button class="btn btn-sm btn-ghost" id="btn-close-settings" type="button">
+            <span data-icon="arrow-left" data-size="15"></span>
+            <span>返回画册</span>
+          </button>
+          <h2 class="settings-title">系统设置</h2>
+        </div>
+        <nav class="settings-nav">
+          <button class="settings-tab active" data-stab="libraries" type="button">
+            <span data-icon="hard-drive" data-size="16"></span>
+            <span>图库目录</span>
+          </button>
+          <button class="settings-tab" data-stab="general" type="button">
+            <span data-icon="palette" data-size="16"></span>
+            <span>外观与偏好</span>
+          </button>
+          <button class="settings-tab" data-stab="storage" type="button">
+            <span data-icon="cpu" data-size="16"></span>
+            <span>缓存与性能</span>
+          </button>
+          <button class="settings-tab" data-stab="tasks" type="button">
+            <span data-icon="list-checks" data-size="16"></span>
+            <span>任务与计划</span>
+          </button>
+          <button class="settings-tab" data-stab="ai" type="button">
+            <span data-icon="sparkles" data-size="16"></span>
+            <span>智能识别</span>
+          </button>
+          <button class="settings-tab" data-stab="users" type="button">
+            <span data-icon="shield" data-size="16"></span>
+            <span>账号与用户</span>
+          </button>
+        </nav>
+      </aside>
+
+      <section class="settings-content">
+        <div class="settings-pane" id="settings-pane-libraries">
+          <div class="settings-pane-head">
+            <div>
+              <h3>图库目录</h3>
+              <p class="settings-desc">管理接入 Folio 索引的媒体文件夹（可在部署环境变量或下方随时添加目录），可单独控制是否允许重命名、移动、复制与移入回收站。</p>
+            </div>
+            <button class="btn btn-primary" id="btn-add-library" type="button">
+              <span data-icon="folder-plus" data-size="16"></span>
+              <span>添加媒体目录</span>
+            </button>
+          </div>
+          <div class="libs-list" id="libs-list"></div>
+        </div>
+
+        <div class="settings-pane hidden" id="settings-pane-general">
+          <div class="settings-pane-head">
+            <div>
+              <h3>外观与偏好</h3>
+              <p class="settings-desc">自定义页面主题、字体与布局密度，以及跨端浏览位置记忆、看图与视频默认行为。</p>
+            </div>
+          </div>
+
+          <div class="ai-panel-card" id="appearance-card">
+            <div class="ai-card-title">外观与排版</div>
+            <div class="pref-list">
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">界面主题</div>
+                  <div class="pref-row-desc">选择浅色画廊、深色炭黑或自动跟随操作系统</div>
+                </div>
+                <div class="seg-group" id="pref-theme-group" role="group" aria-label="界面主题">
+                  <button class="seg-btn active" data-theme-val="light" type="button"><span data-icon="sun" data-size="13"></span><span>浅色</span></button>
+                  <button class="seg-btn" data-theme-val="dark" type="button"><span data-icon="moon" data-size="13"></span><span>深色</span></button>
+                  <button class="seg-btn" data-theme-val="auto" type="button"><span data-icon="monitor" data-size="13"></span><span>跟随系统</span></button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">主题强调色</div>
+                  <div class="pref-row-desc">控制选中高亮、主按钮与路径导航点缀色调</div>
+                </div>
+                <div class="accent-swatches" id="pref-accent-group" role="group" aria-label="主题强调色">
+                  <button class="accent-swatch active" data-accent-val="cobalt" type="button" title="钴蓝 Cobalt" style="--swatch:#1B4F8A"><span class="swatch-dot"></span><span>钴蓝</span></button>
+                  <button class="accent-swatch" data-accent-val="pine" type="button" title="松绿 Pine" style="--swatch:#1D5E4A"><span class="swatch-dot"></span><span>松绿</span></button>
+                  <button class="accent-swatch" data-accent-val="terracotta" type="button" title="陶土 Terracotta" style="--swatch:#9E4735"><span class="swatch-dot"></span><span>陶土</span></button>
+                  <button class="accent-swatch" data-accent-val="slate" type="button" title="岩灰 Slate" style="--swatch:#3B495E"><span class="swatch-dot"></span><span>岩灰</span></button>
+                  <button class="accent-swatch" data-accent-val="indigo" type="button" title="靛紫 Indigo" style="--swatch:#434190"><span class="swatch-dot"></span><span>靛紫</span></button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">排版字体</div>
+                  <div class="pref-row-desc">切换页面标题、面包屑与正文阅读字形风格</div>
+                </div>
+                <div class="seg-group" id="pref-font-group" role="group" aria-label="排版字体">
+                  <button class="seg-btn active" data-font-val="editorial" type="button">画报衬线（默认）</button>
+                  <button class="seg-btn" data-font-val="sans" type="button">现代无衬线</button>
+                  <button class="seg-btn" data-font-val="system" type="button">系统原生</button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">页面布局密度</div>
+                  <div class="pref-row-desc">调整卡片间距、顶栏与内容区留白，控制单屏信息量</div>
+                </div>
+                <div class="seg-group" id="pref-density-group" role="group" aria-label="页面布局密度">
+                  <button class="seg-btn" data-density-val="compact" type="button">紧凑</button>
+                  <button class="seg-btn active" data-density-val="comfortable" type="button">舒适（默认）</button>
+                  <button class="seg-btn" data-density-val="spacious" type="button">宽松</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-panel-card" id="ui-cache-card">
+            <div class="ai-row-split">
+              <div>
+                <div class="ai-card-title">浏览位置与状态记忆</div>
+                <div class="ai-card-sub">自动保存所在目录、目录树展开状态、页面滚动位置、排序方式与长视频播放断点；同步存至浏览器与服务端数据库，刷新或换设备打开即可续看。</div>
+              </div>
+              <div class="ui-cache-controls">
+                <label class="switch-label">
+                  <input type="checkbox" class="switch-input" id="ui-state-enabled-switch" checked />
+                  <span class="switch-track"></span>
+                  <span id="ui-state-enabled-lbl">已启用</span>
+                </label>
+                <button class="btn btn-sm" id="btn-ui-state-clear" type="button" title="清除本地与服务端保存的所有浏览位置缓存">
+                  <span data-icon="rotate-ccw" data-size="13"></span>
+                  <span>清除记忆</span>
+                </button>
+              </div>
+            </div>
+            <div class="ai-card-sub mono" id="ui-cache-meta" style="margin-top:8px">--</div>
+          </div>
+
+          <div class="ai-panel-card" id="viewing-prefs-card">
+            <div class="ai-card-title">看图与阅读偏好</div>
+            <div class="pref-list">
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">看图背景底色</div>
+                  <div class="pref-row-desc">切换灯箱默认背景色，看图时也可在右上角「更多」菜单随时切换</div>
+                </div>
+                <select class="select-sm pref-select" id="pref-lb-paper" aria-label="看图背景底色">
+                  <option value="dark">纯黑影院（默认）</option>
+                  <option value="paper">画纸浅底</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">低分辨率图片 / GIF 默认缩放</div>
+                  <div class="pref-row-desc">尺寸小于当前屏幕时是否自动按比例放大铺满视口（看图菜单也可临时切换 1:1 像素）</div>
+                </div>
+                <select class="select-sm pref-select" id="pref-lb-fit-fill" aria-label="低分辨率图片缩放">
+                  <option value="fill">按视口比例铺满（推荐）</option>
+                  <option value="native">1:1 原始像素居中</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">视频播完自动连播</div>
+                  <div class="pref-row-desc">当前视频播放结束后自动切换到同目录下一项继续观看</div>
+                </div>
+                <label class="switch-label">
+                  <input type="checkbox" class="switch-input" id="pref-vp-autonext" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">悬浮预览条默认位置</div>
+                  <div class="pref-row-desc">灯箱内按 P 可一键显隐，鼠标悬停预览条时会自动保持显示</div>
+                </div>
+                <select class="select-sm pref-select" id="pref-strip-pos" aria-label="悬浮预览条默认位置">
+                  <option value="off">默认隐藏</option>
+                  <option value="left">左侧悬浮</option>
+                  <option value="bottom">底部悬浮</option>
+                  <option value="right">右侧悬浮</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <div class="pref-row-copy">
+                  <div class="pref-row-title">列表卡片大小</div>
+                  <div class="pref-row-desc">可在画册工具栏右侧滑块实时调节，当前：<span class="mono" id="pref-grid-size-val">180 px</span></div>
+                </div>
+                <button class="btn btn-sm" id="btn-pref-grid-reset" type="button">
+                  <span data-icon="rotate-ccw" data-size="13"></span>
+                  <span>恢复默认</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-panel-card">
+            <div class="ai-card-title">常用快捷键</div>
+            <div class="kbd-grid">
+              <div class="kbd-row"><kbd class="kbd-key">Space</kbd><span>视频播放/暂停 · 看图翻下一页</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">Enter</kbd><span>视频全屏切换 · 末图确认切目录</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">← / →</kbd><span>上一张/下一张 · 首末二次按键切目录</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">[ / ]</kbd><span>文件夹浏览切换上/下一同级目录</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">P</kbd><span>显隐灯箱悬浮缩略图预览条</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">R</kbd><span>进入/切换画册竖向连看模式</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">I / F</kbd><span>展开媒体详情栏 / 收藏当前作品</span></div>
+              <div class="kbd-row"><kbd class="kbd-key">Ctrl K</kbd><span>聚焦全局搜索（文件名 / AI 搜图）</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-pane hidden" id="settings-pane-tasks">
+          <div class="settings-pane-head">
+            <div>
+              <h3>任务与计划</h3>
+              <p class="settings-desc">配置每天定时或按固定周期自动扫描图库；新发现的文件会按流水线依次完成网格缩略图生成与智能识别排队，前台浏览时后台任务自动让路。</p>
+            </div>
+            <div class="settings-pane-btns">
+              <button class="btn" id="btn-tasks-pause" type="button">
+                <span data-icon="pause" data-size="14"></span>
+                <span>暂停队列</span>
+              </button>
+              <button class="btn" id="btn-tasks-clear" type="button">
+                <span data-icon="trash-2" data-size="14"></span>
+                <span>清空已完成</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="task-sched-card">
+            <div class="task-sched-row">
+              <div class="task-sched-fields">
+                <label class="task-field">
+                  <span>定时计划</span>
+                  <select class="select-sm" id="sched-mode">
+                    <option value="daily">每天定时扫描</option>
+                    <option value="interval">按固定小时间隔</option>
+                    <option value="off">关闭自动扫描</option>
+                  </select>
+                </label>
+                <label class="task-field" id="sched-time-wrap">
+                  <span>执行时间</span>
+                  <input type="time" class="input-sm mono" id="sched-time" value="03:00" />
+                </label>
+                <label class="task-field hidden" id="sched-hours-wrap">
+                  <span>间隔（小时）</span>
+                  <input type="number" class="input-sm mono" id="sched-hours" min="1" max="168" value="12" style="width:76px" />
+                </label>
+                <button class="btn btn-sm btn-primary" id="btn-save-sched" type="button">保存定时配置</button>
+              </div>
+              <div class="task-next-pill mono" id="sched-next-pill">下次执行：--</div>
+            </div>
+
+            <div class="pipeline-row">
+              <span class="pipe-step active">1. 增量扫描发现新文件</span>
+              <span class="pipe-arrow" data-icon="chevron-right" data-size="14"></span>
+              <label class="switch-label pipe-step">
+                <input type="checkbox" class="switch-input" id="pipe-thumb-sm" checked />
+                <span class="switch-track"></span>
+                <span>2. 生成网格缩略图</span>
+              </label>
+              <span class="pipe-arrow" data-icon="chevron-right" data-size="14"></span>
+              <label class="switch-label pipe-step">
+                <input type="checkbox" class="switch-input" id="pipe-ai" />
+                <span class="switch-track"></span>
+                <span>3. 智能识别 (SigLIP 2)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="task-quick-bar">
+            <button class="btn btn-sm btn-primary" id="btn-enqueue-scan" type="button"><span data-icon="refresh-cw" data-size="13"></span><span>立即全库扫描</span></button>
+            <button class="btn btn-sm" id="btn-enqueue-sm" type="button"><span data-icon="images" data-size="13"></span><span>全库缩略图补全</span></button>
+            <button class="btn btn-sm" id="btn-enqueue-ai" type="button"><span data-icon="sparkles" data-size="13"></span><span>智能识别入队</span></button>
+          </div>
+
+          <p class="task-drag-hint">提示：排队中的任务可直接上下拖拽调整顺序，或点击「插队执行」立即优先运行（运行中的长任务会自动让位并在完成后无缝续跑）。</p>
+          <div class="tasks-list" id="tasks-jobs-list"></div>
+        </div>
+
+        <div class="settings-pane hidden" id="settings-pane-storage">
+          <div class="settings-pane-head">
+            <div>
+              <h3>缓存与性能</h3>
+              <p class="settings-desc">磁盘仅持久保存轻量的网格缩略图与 SQLite 全文索引；看图时的原图预读与超大图 2K 预览全部在服务端内存中即时完成，不额外消耗硬盘。</p>
+            </div>
+          </div>
+          <div class="ai-panel-card" id="cache-policy-card">
+            <div class="ai-row-split">
+              <div>
+                <div class="ai-card-title">看图加载与内存加速</div>
+                <div class="ai-card-sub">相邻翻页预读与超大图 2K 内存转换仅占用服务端内存，不落盘；后台缩略图预热遇到前台看图请求时会自动瞬停让路。</div>
+              </div>
+              <button class="btn btn-sm" id="btn-clear-ram-cache" type="button" title="释放内存热缓存并清理磁盘历史高清残留">
+                <span data-icon="rotate-ccw" data-size="13"></span>
+                <span>释放内存缓存</span>
+              </button>
+            </div>
+            <div class="cache-policy-grid">
+              <label class="ai-adv-field">
+                <span>看图加载策略</span>
+                <select class="select-sm" id="cache-raw-direct">
+                  <option value="8">智能直出（≤ 8 MB 原图 · 推荐）</option>
+                  <option value="9999">始终直出原片（不生成 2K）</option>
+                  <option value="2">省流加速（≤ 2 MB 原图）</option>
+                </select>
+              </label>
+              <label class="ai-adv-field">
+                <span>内存热缓存上限</span>
+                <select class="select-sm" id="cache-ram-limit">
+                  <option value="256">256 MB</option>
+                  <option value="512">512 MB（推荐 · 默认）</option>
+                  <option value="1024">1 GB</option>
+                  <option value="2048">2 GB</option>
+                  <option value="4096">4 GB</option>
+                </select>
+              </label>
+              <label class="ai-adv-field">
+                <span>后台并发线程</span>
+                <select class="select-sm" id="cache-thumb-workers">
+                  <option value="2">2 线程（极低负载）</option>
+                  <option value="4">4 线程（推荐 · 默认）</option>
+                  <option value="6">6 线程（高速）</option>
+                  <option value="8">8 线程（满速）</option>
+                </select>
+              </label>
+            </div>
+            <div class="cache-strategy-hint" id="cache-strategy-hint">当前策略：≤ 8 MB 直接读取无损原图；超大图先在内存中即时生成 2K 预览，放大或点「查看原图」无损加载。</div>
+            <div class="ai-card-sub mono" id="cache-tier-meta" style="margin-top:8px">--</div>
+          </div>
+          <div class="warmup-progress-card" id="warmup-progress-card">
+            <div class="warmup-head-row">
+              <div class="warmup-title-group">
+                <strong id="warmup-label">缩略图后台预热</strong>
+                <span class="mono warmup-stats" id="warmup-stats">-- / --</span>
+              </div>
+              <button class="btn btn-sm" id="btn-warmup-toggle" type="button">
+                <span data-icon="pause" data-size="14"></span>
+                <span>暂停预热</span>
+              </button>
+            </div>
+            <div class="warmup-bar-track"><div class="warmup-bar-fill" id="warmup-fill" style="width:0%"></div></div>
+          </div>
+          <div class="stats-cards" id="settings-storage-cards"></div>
+        </div>
+
+        <div class="settings-pane hidden" id="settings-pane-ai">
+          <div class="settings-pane-head">
+            <div>
+              <h3>智能识别</h3>
+              <p class="settings-desc">采用开源多语言多模态 ONNX 模型（<code>SigLIP 2 Base-256 INT8</code>，约 365 MB 存放于本地数据卷），本地识别图片和视频内容，实现「以文搜图」「搜索相似照片」「智能分类」「检查相似项」与「视频增强识别」，零云端上传。</p>
+            </div>
+            <label class="switch-label">
+              <input type="checkbox" class="switch-input" id="ai-enabled-switch" checked />
+              <span class="switch-track"></span>
+              <span>启用智能识别</span>
+            </label>
+          </div>
+
+          <div class="ai-panel-card" id="ai-model-card">
+            <div class="ai-row-split">
+              <div>
+                <div class="ai-card-title" id="ai-model-title">多模态识别模型：检测中…</div>
+                <div class="ai-card-sub mono" id="ai-model-sub">--</div>
+              </div>
+              <button class="btn btn-sm btn-primary hidden" id="btn-ai-download" type="button">
+                <span data-icon="download" data-size="14"></span>
+                <span>一键下载模型 (~365 MB)</span>
+              </button>
+            </div>
+            <div class="model-source-row">
+              <label class="model-source-label">
+                <span>下载源</span>
+                <select class="select-sm" id="ai-dl-mirror">
+                  <option value="auto">自动优选（智能探测）</option>
+                  <option value="hf">Hugging Face（官方）</option>
+                  <option value="hf-mirror">HF-Mirror（镜像）</option>
+                  <option value="modelscope">ModelScope（镜像）</option>
+                </select>
+              </label>
+              <button class="btn btn-xs" id="btn-ai-probe" type="button"><span data-icon="refresh-cw" data-size="12"></span><span>探测线路</span></button>
+              <button class="btn btn-xs" id="btn-ai-offline-toggle" type="button"><span data-icon="download" data-size="12"></span><span>官方直链 / 离线下载</span></button>
+            </div>
+            <div class="probe-results hidden" id="ai-probe-results"></div>
+            <div class="offline-guide-box hidden" id="ai-offline-box">
+              <div class="offline-path-row">
+                <span>目标目录（宿主机对应 <code>data/models/</code>）：<code id="ai-offline-path">--</code></span>
+                <div style="display:flex;gap:6px;flex-shrink:0">
+                  <button class="btn btn-xs" id="btn-ai-copy-path" type="button">复制路径</button>
+                  <button class="btn btn-xs btn-primary" id="btn-ai-recheck" type="button">重新检测本地文件</button>
+                </div>
+              </div>
+              <div class="offline-files-list" id="ai-offline-files"></div>
+            </div>
+            <div class="warmup-bar-track hidden" id="ai-dl-track" style="margin-top:10px">
+              <div class="warmup-bar-fill" id="ai-dl-fill" style="width:0%"></div>
+            </div>
+          </div>
+
+          <div class="ai-panel-card">
+            <div class="warmup-head-row">
+              <strong id="ai-idx-label">特征索引进度</strong>
+              <span class="mono" id="ai-idx-stats">-- / --</span>
+            </div>
+            <div class="warmup-bar-track">
+              <div class="warmup-bar-fill" id="ai-idx-fill" style="width:0%"></div>
+            </div>
+            <div class="ai-actions-row">
+              <button class="btn btn-sm" id="btn-ai-advanced" type="button"><span data-icon="settings" data-size="13"></span><span>高级设置</span></button>
+              <button class="btn btn-sm btn-danger-soft" id="btn-ai-reset" type="button"><span data-icon="rotate-ccw" data-size="13"></span><span>重置</span></button>
+              <button class="btn btn-sm" id="btn-ai-index-dir" type="button"><span data-icon="folder" data-size="13"></span><span>按目录识别</span></button>
+              <button class="btn btn-sm btn-primary" id="btn-ai-index-all" type="button"><span data-icon="sparkles" data-size="13"></span><span>处理未识别照片</span></button>
+            </div>
+            <div class="ai-actions-row" style="margin-top:8px">
+              <button class="btn btn-sm" id="btn-ai-classify" type="button"><span data-icon="refresh-cw" data-size="13"></span><span>更新智能分类</span></button>
+              <button class="btn btn-sm" id="btn-ai-duplicates" type="button"><span data-icon="layers" data-size="13"></span><span>检查相似项</span></button>
+            </div>
+
+            <div class="ai-adv-box hidden" id="ai-advanced-box">
+              <div class="ai-adv-grid">
+                <label class="ai-adv-field">
+                  <span>CPU 推理线程数</span>
+                  <select class="select-sm" id="ai-cfg-threads">
+                    <option value="2">2 线程 (最省资源)</option>
+                    <option value="4">4 线程 (推荐)</option>
+                    <option value="6">6 线程</option>
+                    <option value="8">8 线程 (高速)</option>
+                  </select>
+                </label>
+                <label class="ai-adv-field">
+                  <span>每批处理张数</span>
+                  <select class="select-sm" id="ai-cfg-batch">
+                    <option value="4">4 张</option>
+                    <option value="8">8 张 (推荐)</option>
+                    <option value="16">16 张</option>
+                  </select>
+                </label>
+                <label class="ai-adv-field">
+                  <span>搜图相关性下限</span>
+                  <input type="number" step="0.005" min="0" max="0.5" class="input-sm mono" id="ai-cfg-minscore" value="0.055" />
+                </label>
+                <label class="ai-adv-field">
+                  <span>智能分类门槛</span>
+                  <input type="number" step="0.005" min="0.02" max="0.5" class="input-sm mono" id="ai-cfg-catthresh" value="0.095" />
+                </label>
+                <label class="ai-adv-field">
+                  <span>相似项查重阈值</span>
+                  <input type="number" step="0.01" min="0.80" max="0.999" class="input-sm mono" id="ai-cfg-dupthresh" value="0.96" />
+                </label>
+                <label class="ai-adv-field">
+                  <span>模型下载线路</span>
+                  <select class="select-sm" id="ai-cfg-mirror">
+                    <option value="auto">自动优选（智能探测）</option>
+                    <option value="hf">Hugging Face（官方）</option>
+                    <option value="hf-mirror">HF-Mirror（镜像）</option>
+                    <option value="modelscope">ModelScope（镜像）</option>
+                  </select>
+                </label>
+              </div>
+              <div style="margin-top:10px;display:flex;justify-content:flex-end">
+                <button class="btn btn-sm btn-primary" id="btn-ai-save-cfg" type="button">保存高级设置</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="ai-panel-card">
+            <div class="ai-row-split">
+              <div>
+                <div class="ai-card-title">视频增强识别</div>
+                <div class="ai-card-sub">默认对视频封面帧做基础识别。开启后将对视频均匀抽取 4 个关键帧进行增强识别，搜索时能精准命中视频内片段，但会占用更多 CPU 且耗时较长。</div>
+              </div>
+              <label class="switch-label">
+                <input type="checkbox" class="switch-input" id="ai-video-enhanced" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div style="margin-top:10px;display:flex;justify-content:flex-end">
+              <button class="btn btn-sm" id="btn-ai-enhance-videos" type="button"><span data-icon="film" data-size="13"></span><span>补充识别未增强视频</span></button>
+            </div>
+          </div>
+
+          <div class="ai-panel-card" id="face-model-card">
+            <div class="warmup-head-row" style="margin-bottom:8px">
+              <div>
+                <div class="ai-card-title" id="face-model-title">本地人脸识别与人物聚类（InsightFace buffalo_sc）</div>
+                <div class="ai-card-sub mono" id="face-model-sub">仅 ~15.4 MB，纯本地 ONNX 人脸检测与同人聚类</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px">
+                <button class="btn btn-sm btn-primary hidden" id="btn-face-download" type="button">
+                  <span data-icon="download" data-size="14"></span>
+                  <span>下载人脸模型 (~15 MB)</span>
+                </button>
+                <label class="switch-label">
+                  <input type="checkbox" class="switch-input" id="face-enabled-switch" checked />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+            <div class="model-source-row">
+              <label class="model-source-label">
+                <span>下载源</span>
+                <select class="select-sm" id="face-dl-mirror">
+                  <option value="auto">自动优选（智能探测）</option>
+                  <option value="hf">Hugging Face（官方）</option>
+                  <option value="hf-mirror">HF-Mirror（镜像）</option>
+                  <option value="modelscope">ModelScope（镜像）</option>
+                </select>
+              </label>
+              <button class="btn btn-xs" id="btn-face-probe" type="button"><span data-icon="refresh-cw" data-size="12"></span><span>探测线路</span></button>
+              <button class="btn btn-xs" id="btn-face-offline-toggle" type="button"><span data-icon="download" data-size="12"></span><span>官方直链 / 离线下载</span></button>
+            </div>
+            <div class="probe-results hidden" id="face-probe-results"></div>
+            <div class="offline-guide-box hidden" id="face-offline-box">
+              <div class="offline-path-row">
+                <span>目标目录（宿主机对应 <code>data/models/</code>）：<code id="face-offline-path">--</code></span>
+                <div style="display:flex;gap:6px;flex-shrink:0">
+                  <button class="btn btn-xs" id="btn-face-copy-path" type="button">复制路径</button>
+                  <button class="btn btn-xs btn-primary" id="btn-face-recheck" type="button">重新检测本地文件</button>
+                </div>
+              </div>
+              <div class="offline-files-list" id="face-offline-files"></div>
+            </div>
+            <div class="warmup-bar-track hidden" id="face-dl-track" style="margin-bottom:10px">
+              <div class="warmup-bar-fill" id="face-dl-fill" style="width:0%"></div>
+            </div>
+            <div class="warmup-head-row">
+              <strong id="face-idx-label">人脸检测与聚类进度</strong>
+              <span class="mono" id="face-idx-stats">-- / --</span>
+            </div>
+            <div class="warmup-bar-track">
+              <div class="warmup-bar-fill" id="face-idx-fill" style="width:0%"></div>
+            </div>
+            <div class="ai-actions-row">
+              <button class="btn btn-sm btn-danger-soft" id="btn-face-reset" type="button"><span data-icon="rotate-ccw" data-size="13"></span><span>清空人脸数据</span></button>
+              <button class="btn btn-sm" id="btn-face-cluster" type="button"><span data-icon="users" data-size="13"></span><span>重新聚类</span></button>
+              <button class="btn btn-sm btn-primary" id="btn-face-index" type="button"><span data-icon="user" data-size="13"></span><span>识别未处理照片</span></button>
+            </div>
+            <div class="ai-adv-grid" style="margin-top:12px">
+              <label class="ai-adv-field">
+                <span>检测置信度门槛</span>
+                <input type="number" step="0.05" min="0.25" max="0.9" class="input-sm mono" id="face-cfg-det" value="0.50" />
+              </label>
+              <label class="ai-adv-field">
+                <span>同人余弦聚类阈值</span>
+                <input type="number" step="0.02" min="0.25" max="0.85" class="input-sm mono" id="face-cfg-cluster" value="0.45" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-pane hidden" id="settings-pane-users">
+          <div class="settings-pane-head">
+            <div>
+              <h3>账号与用户权限</h3>
+              <p class="settings-desc">默认关闭登录验证（单人无感打开即用）；开启后可按账号分配「图库访问范围」与「读写 / 只读权限」，收藏与私有相册按账号隔离。</p>
+            </div>
+            <label class="switch-label">
+              <input type="checkbox" class="switch-input" id="auth-enabled-switch" />
+              <span class="switch-track"></span>
+              <span>开启登录验证</span>
+            </label>
+          </div>
+
+          <div class="ai-panel-card hidden" id="auth-setup-inline-card">
+            <div class="ai-card-title">初始化管理员账号</div>
+            <div class="ai-card-sub" style="margin-bottom:10px">开启多用户登录前需先设置至少 1 个管理员账号。</div>
+            <form class="auth-inline-grid" id="form-inline-admin-setup">
+              <input type="text" class="input-sm" id="setup-inline-user" placeholder="管理员用户名（如 admin）" required />
+              <input type="text" class="input-sm" id="setup-inline-name" placeholder="显示昵称（如 管理员）" />
+              <input type="password" class="input-sm" id="setup-inline-pass" placeholder="登录密码（至少 4 位）" required />
+              <button class="btn btn-sm btn-primary" type="submit">创建管理员</button>
+            </form>
+          </div>
+
+          <div class="ai-panel-card" id="users-manage-card">
+            <div class="warmup-head-row" style="margin-bottom:10px">
+              <div>
+                <div class="ai-card-title">用户列表</div>
+                <div class="ai-card-sub mono" id="users-summary-sub">当前用户：未启用多用户登录</div>
+              </div>
+              <div style="display:flex;gap:8px">
+                <button class="btn btn-sm hidden" id="btn-change-my-pw" type="button"><span data-icon="lock" data-size="13"></span><span>修改我的密码</span></button>
+                <button class="btn btn-sm btn-primary" id="btn-user-add" type="button"><span data-icon="user-plus" data-size="13"></span><span>添加用户</span></button>
+              </div>
+            </div>
+            <div class="users-list" id="settings-users-list"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- MODAL: ALBUM SOURCES MANAGEMENT -->
+  <div class="modal-backdrop hidden" id="modal-album-sources">
+    <div class="modal modal-album-sources">
+      <div class="modal-head">
+        <h3 id="album-sources-modal-title">来源文件夹管理</h3>
+        <button class="icon-btn-sm" data-close="modal-album-sources" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="album-sources-toolbar">
+          <span class="album-sources-summary" id="album-sources-summary">可查看、按来源筛选、同步新增或移出聚合来源（不会删除硬盘原文件）</span>
+          <div class="album-sources-toolbar-acts">
+            <button class="btn btn-xs" id="btn-album-sources-sync-all" type="button"><span data-icon="refresh-cw" data-size="13"></span><span>全部同步</span></button>
+            <button class="btn btn-xs btn-primary" id="btn-album-sources-add" type="button"><span data-icon="folder-plus" data-size="13"></span><span>导入文件夹</span></button>
+          </div>
+        </div>
+        <div class="album-sources-list" id="album-sources-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: GRAPHICAL FOLDER PICKER -->
+  <div class="modal-backdrop hidden" id="modal-picker">
+    <div class="modal modal-md" id="picker-dialog">
+      <div class="modal-head">
+        <h3 id="picker-title">选择目录</h3>
+        <button class="icon-btn-sm" data-close="modal-picker" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="picker-bar">
+          <button class="btn btn-xs" id="picker-up" type="button"><span data-icon="corner-left-up" data-size="13"></span><span>上级</span></button>
+          <span class="picker-cur mono" id="picker-cur">/</span>
+        </div>
+        <input type="search" class="input-sm picker-filter hidden" id="picker-filter" placeholder="筛选当前层目录…" autocomplete="off" />
+        <div class="picker-list" id="picker-list"></div>
+        <label class="chk-inline hidden" id="picker-writable-wrap">
+          <input type="checkbox" id="picker-writable" checked />
+          <span>允许在该图库中执行文件管理（改名 / 移动 / 移入回收站）</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="modal-picker" type="button">取消</button>
+        <button class="btn btn-primary" id="picker-confirm" type="button">确定选择当前目录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD TO ALBUM -->
+  <div class="modal-backdrop hidden" id="modal-album-pick">
+    <div class="modal modal-album-pick">
+      <div class="modal-head">
+        <h3>添加到相册</h3>
+        <button class="icon-btn-sm" data-close="modal-album-pick" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <div class="modal-body">
+        <form class="inline-create-album" id="inline-create-album">
+          <input type="text" class="input-sm" id="new-album-inline-name" placeholder="输入新相册名称快速创建…" />
+          <button class="btn btn-xs btn-primary" type="submit">创建并加入</button>
+        </form>
+        <div class="album-pick-list" id="album-pick-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM TRASH -->
+  <div class="modal-backdrop hidden" id="modal-confirm">
+    <div class="modal modal-confirm">
+      <div class="confirm-head">
+        <span class="confirm-icon"><span data-icon="alert-circle" data-size="18"></span></span>
+        <h3 id="confirm-title">删除内容</h3>
+        <button class="icon-btn-sm" data-close="modal-confirm" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <p class="confirm-msg" id="confirm-msg">确定要删除所选内容吗？删除后将在回收站中保留 30 天，期间可还原。</p>
+      <div class="confirm-foot">
+        <button class="btn" data-close="modal-confirm" type="button">取消</button>
+        <button class="btn btn-danger" id="confirm-ok" type="button">移到回收站</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PROMPT INPUT (RENAME / CREATE ALBUM) -->
+  <div class="modal-backdrop hidden" id="modal-prompt">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3 id="prompt-title">输入名称</h3>
+        <button class="icon-btn-sm" data-close="modal-prompt" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <form id="prompt-form">
+        <div class="modal-body">
+          <input type="text" class="input-full mono" id="prompt-input" />
+        </div>
+        <div class="modal-foot">
+          <button class="btn" data-close="modal-prompt" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">确认</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FULLSCREEN LOGIN / FIRST-RUN AUTH OVERLAY (SHOWN ONLY WHEN AUTH IS ENABLED & NOT LOGGED IN) -->
+  <div class="auth-overlay hidden" id="auth-overlay" role="dialog" aria-modal="true" aria-label="账号登录">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark">F</span>
+        <div>
+          <strong class="brand-name">FOLIO</strong>
+          <div class="brand-sub" id="auth-subtitle">登录访问私密画册</div>
+        </div>
+      </div>
+      <form id="auth-login-form" class="auth-form">
+        <label class="ai-adv-field hidden" id="auth-setup-name-row">
+          <span>显示昵称</span>
+          <input type="text" class="input-full" id="auth-display-name" placeholder="例如：管理员" />
+        </label>
+        <label class="ai-adv-field">
+          <span>用户名</span>
+          <input type="text" class="input-full" id="auth-username" placeholder="输入用户名" autocomplete="username" required />
+        </label>
+        <label class="ai-adv-field">
+          <span>密码</span>
+          <input type="password" class="input-full" id="auth-password" placeholder="输入密码" autocomplete="current-password" required />
+        </label>
+        <div class="auth-err hidden" id="auth-err"></div>
+        <button class="btn btn-primary auth-submit-btn" id="auth-submit-btn" type="submit">登录进入画册</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE / EDIT USER -->
+  <div class="modal-backdrop hidden" id="modal-user-edit">
+    <div class="modal modal-md">
+      <div class="modal-head">
+        <h3 id="user-modal-title">新建用户</h3>
+        <button class="icon-btn-sm" data-close="modal-user-edit" type="button"><span data-icon="x" data-size="16"></span></button>
+      </div>
+      <form id="user-edit-form">
+        <div class="modal-body user-form-body">
+          <div class="ai-adv-grid">
+            <label class="ai-adv-field">
+              <span>用户名</span>
+              <input type="text" class="input-sm" id="um-username" required />
+            </label>
+            <label class="ai-adv-field">
+              <span>显示昵称</span>
+              <input type="text" class="input-sm" id="um-display-name" />
+            </label>
+            <label class="ai-adv-field">
+              <span>角色</span>
+              <select class="select-sm" id="um-role">
+                <option value="user">普通用户（按图库授权）</option>
+                <option value="admin">管理员（全部图库 + 系统设置）</option>
+              </select>
+            </label>
+            <label class="ai-adv-field">
+              <span id="um-pw-label">登录密码</span>
+              <input type="password" class="input-sm" id="um-password" placeholder="不少于 4 位" />
+            </label>
+          </div>
+          <label class="chk-inline" style="margin-top:8px">
+            <input type="checkbox" id="um-enabled" checked />
+            <span>启用此账号</span>
+          </label>
+          <div class="drawer-label" style="margin-top:12px" id="um-libs-title">图库访问与写入权限（普通用户生效）</div>
+          <div class="um-libs-list" id="um-libs-list"></div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" data-close="modal-user-edit" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存账号</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack"></div>
+  <script src="/static/icons.js?v=2.5.4"></script>
+  <script src="/static/app.js?v=2.5.4"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local runtime data & secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+
+# Personal deployment / NAS-specific overrides
+deploy_to_nas.py
+docker-compose.yml
+docker-compose.override.yml
+docker-compose.local.yml
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

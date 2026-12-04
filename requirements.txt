@@ -1,0 +1,8 @@
+starlette
+uvicorn
+pillow
+pillow-heif
+httpx
+numpy
+onnxruntime
+sentencepiece
