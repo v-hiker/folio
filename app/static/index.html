@@ -3,8 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Folio · 画册图库</title>
-  <link rel="stylesheet" href="/static/styles.css?v=2.5.4" />
+  <title>Folio</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=0.0.1" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.0.1" />
   <script>
     (function () {
       try {
@@ -32,11 +34,9 @@
     <div class="nav-backdrop hidden" id="nav-backdrop"></div>
     <aside class="nav-rail" id="nav-rail" aria-label="主导航">
       <div class="nav-brand-wrap">
-        <a class="brand" href="#v=browse" id="brand-home">
-          <span class="brand-mark">F</span>
-          <span class="brand-copy">
-            <strong class="brand-name">FOLIO</strong>
-            <span class="brand-sub">画册</span>
+        <a class="brand" href="#v=browse" id="brand-home" aria-label="Folio" title="Folio">
+          <span class="brand-box">
+            <span class="brand-initial">F</span><span class="brand-tail-wrap"><span class="brand-tail">olio</span></span>
           </span>
         </a>
       </div>
@@ -105,7 +105,6 @@
             <span class="scan-dot-slot"><span class="scan-dot"></span></span>
             <span class="scan-label" id="scan-label">就绪</span>
           </div>
-          <div class="scan-card-sub mono" id="rail-stats">--</div>
         </button>
         <button class="nav-util-btn nav-collapse-btn" id="btn-collapse-nav" type="button" title="收起为图标栏" aria-label="收起左侧导航栏">
           <span class="nav-ico nav-collapse-ico" data-icon="panel-left-close" data-size="16"></span>
@@ -345,28 +344,6 @@
               </div>
             </section>
 
-            <section class="album-sources-bar hidden" id="album-sources-bar" aria-label="相册来源文件夹"></section>
-
-            <div class="preview-stage" id="preview-stage">
-              <!-- SUB-DIRECTORIES / ALBUMS COVER WALL -->
-              <section class="gallery-section hidden" id="dirs-section">
-                <div class="section-label-row">
-                  <h2 class="section-label" id="dirs-section-title">下级画册</h2>
-                  <span class="section-count mono" id="dirs-section-count">0</span>
-                </div>
-                <div class="dir-grid" id="dir-grid"></div>
-              </section>
-
-              <!-- MEDIA PHOTOBOOK GRID -->
-              <section class="gallery-section hidden" id="media-section">
-                <div class="section-label-row">
-                  <h2 class="section-label" id="media-section-title">当前目录作品</h2>
-                  <span class="section-count mono" id="media-section-count">0</span>
-                </div>
-                <div class="media-grid" id="media-grid"></div>
-              </section>
-            </div>
-
             <!-- MAP FOOTPRINTS VIEW CONTAINER -->
             <section class="map-section hidden" id="map-section">
               <div class="map-stage-card">
@@ -394,6 +371,28 @@
                 <div class="map-cities-bar" id="map-cities"></div>
               </div>
             </section>
+
+            <section class="album-sources-bar hidden" id="album-sources-bar" aria-label="相册来源文件夹"></section>
+
+            <div class="preview-stage" id="preview-stage">
+              <!-- SUB-DIRECTORIES / ALBUMS COVER WALL -->
+              <section class="gallery-section hidden" id="dirs-section">
+                <div class="section-label-row">
+                  <h2 class="section-label" id="dirs-section-title">下级画册</h2>
+                  <span class="section-count mono" id="dirs-section-count">0</span>
+                </div>
+                <div class="dir-grid" id="dir-grid"></div>
+              </section>
+
+              <!-- MEDIA PHOTOBOOK GRID -->
+              <section class="gallery-section hidden" id="media-section">
+                <div class="section-label-row">
+                  <h2 class="section-label" id="media-section-title">当前目录作品</h2>
+                  <span class="section-count mono" id="media-section-count">0</span>
+                </div>
+                <div class="media-grid" id="media-grid"></div>
+              </section>
+            </div>
 
             <!-- PEOPLE WALL VIEW CONTAINER -->
             <section class="people-section hidden" id="people-section">
@@ -969,6 +968,13 @@
                   <span>间隔（小时）</span>
                   <input type="number" class="input-sm mono" id="sched-hours" min="1" max="168" value="12" style="width:76px" />
                 </label>
+                <label class="task-field" id="sched-daily-mode-wrap">
+                  <span>定时模式</span>
+                  <select class="select-sm" id="sched-daily-mode">
+                    <option value="deep">深度校验（推荐）</option>
+                    <option value="fast">快速增量</option>
+                  </select>
+                </label>
                 <button class="btn btn-sm btn-primary" id="btn-save-sched" type="button">保存定时配置</button>
               </div>
               <div class="task-next-pill mono" id="sched-next-pill">下次执行：--</div>
@@ -984,15 +990,45 @@
               </label>
               <span class="pipe-arrow" data-icon="chevron-right" data-size="14"></span>
               <label class="switch-label pipe-step">
+                <input type="checkbox" class="switch-input" id="pipe-meta" checked />
+                <span class="switch-track"></span>
+                <span>3. GPS / 实况解析</span>
+              </label>
+              <span class="pipe-arrow" data-icon="chevron-right" data-size="14"></span>
+              <label class="switch-label pipe-step">
                 <input type="checkbox" class="switch-input" id="pipe-ai" />
                 <span class="switch-track"></span>
-                <span>3. 智能识别 (SigLIP 2)</span>
+                <span>4. 智能识别 (SigLIP 2)</span>
               </label>
             </div>
           </div>
 
+          <div class="watcher-card" id="watcher-card">
+            <div class="watcher-head">
+              <div class="watcher-title-wrap">
+                <span class="watcher-title">实时目录监听 (Linux inotify)</span>
+                <span class="watcher-status-pill off mono" id="watcher-status-pill">检测中…</span>
+              </div>
+              <div class="watcher-ctrl">
+                <label class="switch-label">
+                  <input type="checkbox" class="switch-input" id="watcher-enabled" checked />
+                  <span class="switch-track"></span>
+                  <span>自动监听变动</span>
+                </label>
+                <label class="task-field">
+                  <span>防抖（秒）</span>
+                  <input type="number" class="input-sm mono" id="watcher-debounce" min="1" max="60" value="3" style="width:68px" />
+                </label>
+                <button class="btn btn-sm" id="btn-watcher-reload" type="button">重建监听</button>
+              </div>
+            </div>
+            <div class="watcher-meta mono" id="watcher-status-meta">正在读取监听状态…</div>
+          </div>
+
           <div class="task-quick-bar">
-            <button class="btn btn-sm btn-primary" id="btn-enqueue-scan" type="button"><span data-icon="refresh-cw" data-size="13"></span><span>立即全库扫描</span></button>
+            <button class="btn btn-sm btn-primary" id="btn-enqueue-scan" type="button"><span data-icon="refresh-cw" data-size="13"></span><span>快速增量扫描</span></button>
+            <button class="btn btn-sm" id="btn-enqueue-deep-scan" type="button"><span data-icon="search" data-size="13"></span><span>全库深度校验</span></button>
+            <button class="btn btn-sm" id="btn-enqueue-meta" type="button"><span data-icon="map-pin" data-size="13"></span><span>补全 GPS/实况</span></button>
             <button class="btn btn-sm" id="btn-enqueue-sm" type="button"><span data-icon="images" data-size="13"></span><span>全库缩略图补全</span></button>
             <button class="btn btn-sm" id="btn-enqueue-ai" type="button"><span data-icon="sparkles" data-size="13"></span><span>智能识别入队</span></button>
           </div>
@@ -1486,7 +1522,7 @@
   </div>
 
   <div class="toast-stack" id="toast-stack"></div>
-  <script src="/static/icons.js?v=2.5.4"></script>
-  <script src="/static/app.js?v=2.5.4"></script>
+  <script src="/static/icons.js?v=0.0.1"></script>
+  <script src="/static/app.js?v=0.0.1"></script>
 </body>
 </html>

@@ -193,7 +193,7 @@ class FolioV2IntegrationTest(unittest.TestCase):
 
         # Health cache/FTS5 telemetry, libraries volume_label & is_default, static icons, short & 3+ char FTS5 search
         h = self.client.get("/api/health").json()
-        self.assertEqual(h["version"], "2.5.4")
+        self.assertEqual(h["version"], config.VERSION)
         self.assertTrue(h["ui_state_enabled"])
         self.assertEqual(h["ui_state"], {})
         self.assertTrue(h["cache"]["fts_enabled"])
@@ -1181,6 +1181,41 @@ class FolioV2IntegrationTest(unittest.TestCase):
             off = admin_c.patch("/api/auth/settings", json={"enabled": False})
             self.assertEqual(off.status_code, 200)
             self.assertFalse(off.json()["enabled"])
+
+    def test_scan_modes_ignore_rules_and_watcher_api(self) -> None:
+        self.scanner.scan("", mode="deep")
+        with TestClient(self.app) as tc:
+            # 1. Fast & deep scan API endpoints
+            r_fast = tc.post("/api/scan", json={"path": "", "mode": "fast"}).json()
+            self.assertTrue(r_fast["completed"])
+            self.assertEqual(r_fast["scan"]["mode"], "fast")
+
+            r_deep = tc.post("/api/scan", json={"path": "", "mode": "deep"}).json()
+            self.assertTrue(r_deep["completed"])
+            self.assertEqual(r_deep["scan"]["mode"], "deep")
+
+            # 2. Library ignore_patterns persisted & exposed
+            patch_lib = tc.patch(
+                f"/api/libraries/{self.lib1['id']}",
+                json={"ignore_patterns": "temp_cache, *.tmp"},
+            ).json()
+            self.assertEqual(patch_lib["library"]["ignore_count"], 2)
+            self.assertIn("temp_cache", patch_lib["library"]["ignore_patterns"])
+
+            # 3. Watcher status & config API
+            wst = tc.get("/api/watcher/status").json()
+            self.assertIn("supported", wst)
+            wcfg = tc.patch("/api/watcher/config", json={"debounce_sec": 5, "enabled": False}).json()
+            self.assertEqual(wcfg["debounce_sec"], 5.0)
+            self.assertFalse(wcfg["enabled"])
+
+            # 4. Schedule daily_scan_mode & auto_meta persistence
+            sched = tc.patch(
+                "/api/tasks/schedule",
+                json={"daily_scan_mode": "fast", "auto_meta": False},
+            ).json()["schedule"]
+            self.assertEqual(sched["daily_scan_mode"], "fast")
+            self.assertFalse(sched["auto_meta"])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,14 @@
 """Runtime configuration, volume boundaries, and path safety helpers for Folio."""
 
 import datetime
+import fnmatch
 import os
 import posixpath
 import re
 import unicodedata
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = "2.5.4"
+VERSION = "0.0.1"
 
 HOST = os.environ.get("FOLIO_HOST", "0.0.0.0")
 PORT = int(os.environ.get("FOLIO_PORT", "9096"))
@@ -54,8 +55,6 @@ def get_volume_labels() -> dict[str, str]:
             out[kn] = v.strip()
     return out
 
-
-VOLUME_LABELS = get_volume_labels()
 
 DEFAULT_LIBRARY = os.environ.get("FOLIO_DEFAULT_LIBRARY", "").rstrip("/")
 
@@ -141,6 +140,7 @@ def get_allowed_roots() -> list[str]:
 
 
 ALLOWED_ROOTS = get_allowed_roots()
+VOLUME_LABELS = get_volume_labels()
 
 
 def is_within(path: str, root: str) -> bool:
@@ -149,10 +149,11 @@ def is_within(path: str, root: str) -> bool:
         return False
     p = norm_abs_path(path)
     r = norm_abs_path(root)
-    try:
-        return os.path.commonpath([r, p]) == r
-    except ValueError:
+    if not p or not r:
         return False
+    if r == "/":
+        return p.startswith("/")
+    return p == r or p.startswith(r + "/")
 
 
 def assert_within_allowed_roots(path: str, allowed_roots: list[str] | None = None) -> str:
@@ -215,3 +216,45 @@ def like_prefix_bounds(scope_path: str) -> tuple[str, str]:
     """Return escaped LIKE pattern and ESCAPE char for 'scope_path/%'."""
     escaped = scope_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"{escaped}/%", "\\"
+
+
+def parse_ignore_patterns(raw: str | None) -> list[str]:
+    """Parse comma/newline-separated ignore patterns, dropping blanks and # comments."""
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in str(raw).replace("\r\n", "\n").split("\n"):
+        stripped_line = line.strip()
+        if not stripped_line or stripped_line.startswith("#"):
+            continue
+        for token in stripped_line.split(","):
+            pat = token.strip().replace("\\", "/").strip("/")
+            if not pat or pat.startswith("#"):
+                continue
+            if pat not in seen:
+                seen.add(pat)
+                out.append(pat)
+    return out
+
+
+def match_ignore_pattern(name: str, rel_from_lib: str, patterns: list[str]) -> bool:
+    """Return True if basename or relative path matches any ignore pattern (case-insensitive)."""
+    if not patterns:
+        return False
+    name_cf = (name or "").casefold()
+    rel_norm = (rel_from_lib or "").replace("\\", "/").strip("/")
+    rel_cf = rel_norm.casefold()
+    for pat in patterns:
+        pat_cf = pat.casefold()
+        if "/" in pat_cf:
+            if rel_cf and (
+                fnmatch.fnmatch(rel_cf, pat_cf)
+                or rel_cf == pat_cf
+                or rel_cf.startswith(pat_cf + "/")
+            ):
+                return True
+        else:
+            if name_cf and fnmatch.fnmatch(name_cf, pat_cf):
+                return True
+    return False

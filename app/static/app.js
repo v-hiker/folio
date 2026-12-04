@@ -1083,7 +1083,10 @@
     const lbl = $("#scan-label");
     const tInfo = tasks || (state.lastHealth && state.lastHealth.tasks);
     if (stats) {
-      $("#rail-stats").textContent = `${stats.total_images.toLocaleString()} 图 · ${stats.total_videos.toLocaleString()} 视频`;
+      const statsText = `${stats.total_images.toLocaleString()} 图 · ${stats.total_videos.toLocaleString()} 视频`;
+      const railStats = $("#rail-stats");
+      if (railStats) railStats.textContent = statsText;
+      if (card) card.title = `点击查看扫描任务队列与后台进度（${statsText}）`;
       $("#tree-dir-count").textContent = `${stats.media_dirs} 册`;
       const tb = $("#nav-trash-badge");
       if (stats.trash_count > 0) {
@@ -1113,10 +1116,12 @@
               setScanUiActive(false);
               const newCnt = Number(st.scan.new_files || 0);
               const filesCnt = Number(st.scan.files_scanned || 0);
+              const skipCnt = Number(st.scan.dirs_skipped || 0);
+              const skipNote = skipCnt > 0 ? `（跳过 ${skipCnt.toLocaleString()} 个未变目录）` : "";
               toast(
                 newCnt > 0
-                  ? `扫描完成：共 ${filesCnt.toLocaleString()} 项，发现 ${newCnt} 个新增/变更 (${st.scan.elapsed_sec}s)`
-                  : `扫描完成：共 ${filesCnt.toLocaleString()} 项，暂无变化 (${st.scan.elapsed_sec}s)`
+                  ? `扫描完成：共 ${filesCnt.toLocaleString()} 项${skipNote}，发现 ${newCnt} 个新增/变更 (${st.scan.elapsed_sec}s)`
+                  : `扫描完成：共 ${filesCnt.toLocaleString()} 项${skipNote}，暂无变化 (${st.scan.elapsed_sec}s)`
               );
               await applyPostScanRefresh((st.scan && st.scan.scope_path) || "");
             }
@@ -1141,14 +1146,14 @@
     }
   }
 
-  async function triggerScan(scopePath = "", triggerBtn = null) {
+  async function triggerScan(scopePath = "", triggerBtn = null, mode = "fast") {
     if (state.scanLaunching) return;
     state.scanLaunching = true;
     setScanUiActive(true, { scopePath });
     if (triggerBtn) triggerBtn.classList.add("is-spinning");
     const t0 = performance.now();
     try {
-      const res = await apiJson("/api/scan", "POST", { path: scopePath });
+      const res = await apiJson("/api/scan", "POST", { path: scopePath, mode });
       if (res.completed) {
         const remain = 240 - (performance.now() - t0);
         if (remain > 0) await new Promise((r) => setTimeout(r, remain));
@@ -1156,11 +1161,14 @@
         const sc = res.scan || {};
         const newCnt = Number(res.new_files ?? sc.new_files ?? 0);
         const filesCnt = Number(sc.files_scanned || 0);
+        const skipCnt = Number(sc.dirs_skipped || 0);
+        const skipNote = skipCnt > 0 ? `（跳过 ${skipCnt.toLocaleString()} 个未变目录）` : "";
         const sec = sc.elapsed_sec ?? 0;
+        const prefix = mode === "deep" ? "全库深度校验完成" : (scopePath ? "目录扫描完成" : "全库快速扫描完成");
         toast(
           newCnt > 0
-            ? `${scopePath ? "目录扫描完成" : "全库扫描完成"}：发现 ${newCnt} 个新增/变更 (${sec}s)`
-            : `${scopePath ? "目录已是最新" : "全库已是最新"}：共核对 ${filesCnt.toLocaleString()} 项 (${sec}s)`
+            ? `${prefix}：发现 ${newCnt} 个新增/变更${skipNote} (${sec}s)`
+            : `${scopePath ? "目录已是最新" : "全库已是最新"}：共核对 ${filesCnt.toLocaleString()} 项${skipNote} (${sec}s)`
         );
         await applyPostScanRefresh(scopePath);
       } else {
@@ -1878,6 +1886,51 @@
     const mode = $("#sched-mode").value;
     $("#sched-time-wrap").classList.toggle("hidden", mode !== "daily");
     $("#sched-hours-wrap").classList.toggle("hidden", mode !== "interval");
+    $("#sched-daily-mode-wrap")?.classList.toggle("hidden", mode !== "daily");
+  }
+
+  function renderWatcherCard(w, syncForm = true) {
+    if (!w || !$("#watcher-card")) return;
+    const pill = $("#watcher-status-pill");
+    const meta = $("#watcher-status-meta");
+    if (syncForm) {
+      if ($("#watcher-enabled")) $("#watcher-enabled").checked = !!w.enabled;
+      if ($("#watcher-debounce")) $("#watcher-debounce").value = String(w.debounce_sec ?? 3);
+    }
+    if (!w.supported) {
+      pill.className = "watcher-status-pill off mono";
+      pill.textContent = "非 Linux 平台不可用";
+      meta.textContent = `当前运行环境 (${w.platform || "unknown"}) 不支持内核 inotify，将依赖定时与手动快速增量扫描。`;
+      return;
+    }
+    if (!w.enabled) {
+      pill.className = "watcher-status-pill off mono";
+      pill.textContent = "已关闭";
+      meta.textContent = "开启后可毫秒级捕获 NAS 新增/删改文件，防抖后仅局部扫描对应目录。";
+      return;
+    }
+    if (w.limit_reached) {
+      pill.className = "watcher-status-pill warn mono";
+      pill.textContent = `配额已满 (${(w.watches_count || 0).toLocaleString()})`;
+      meta.textContent = w.last_error || "已达 inotify watch 上限，请在宿主机执行：sysctl -w fs.inotify.max_user_watches=524288";
+      return;
+    }
+    if (w.running) {
+      pill.className = "watcher-status-pill ok mono";
+      pill.textContent = `监听中 · ${(w.watches_count || 0).toLocaleString()} 目录`;
+      const hostMax = w.host_max_user_watches ? `内核上限 ${Number(w.host_max_user_watches).toLocaleString()}` : "";
+      const parts = [
+        `已捕获 ${Number(w.events_total || 0).toLocaleString()} 次变更`,
+        `自动触发 ${Number(w.scans_triggered || 0).toLocaleString()} 次局部扫描`,
+      ];
+      if (Number(w.pending_dirs || 0) > 0) parts.push(`防抖排队 ${w.pending_dirs} 目录`);
+      if (hostMax) parts.push(hostMax);
+      meta.textContent = parts.join(" · ");
+    } else {
+      pill.className = "watcher-status-pill warn mono";
+      pill.textContent = "未运行";
+      meta.textContent = w.last_error || "等待监听服务启动…";
+    }
   }
 
   async function renderTasksPane(syncForm = true) {
@@ -1888,11 +1941,14 @@
         $("#sched-mode").value = sched.enabled ? (sched.mode || "daily") : "off";
         $("#sched-time").value = sched.daily_time || "03:00";
         $("#sched-hours").value = String(sched.interval_hours || 12);
+        if ($("#sched-daily-mode")) $("#sched-daily-mode").value = sched.daily_scan_mode || "deep";
         $("#pipe-thumb-sm").checked = sched.auto_thumb_sm !== false;
         if ($("#pipe-thumb-lg")) $("#pipe-thumb-lg").checked = !!sched.auto_thumb_lg;
+        if ($("#pipe-meta")) $("#pipe-meta").checked = sched.auto_meta !== false;
         $("#pipe-ai").checked = !!sched.auto_ai;
         syncSchedInputsVisibility();
       }
+      renderWatcherCard(data.watcher, syncForm);
       $("#sched-next-pill").textContent = `下次执行：${sched.next_run_at || "未开启"}`;
 
       const pBtn = $("#btn-tasks-pause");
@@ -2075,6 +2131,13 @@
         ro.textContent = "仅浏览 (只读)";
         top.appendChild(ro);
       }
+      if (Number(lib.ignore_count || 0) > 0) {
+        const ig = document.createElement("span");
+        ig.className = "lib-pill vol";
+        ig.title = lib.ignore_patterns || "";
+        ig.textContent = `忽略 ${lib.ignore_count} 项`;
+        top.appendChild(ig);
+      }
 
       const renameLibBtn = document.createElement("button");
       renameLibBtn.type = "button";
@@ -2120,6 +2183,23 @@
       txt.textContent = "允许文件管理";
       swLbl.append(chk, track, txt);
 
+      const ignoreBtn = document.createElement("button");
+      ignoreBtn.type = "button";
+      ignoreBtn.className = "btn btn-sm";
+      ignoreBtn.title = "设置跳过不扫描的目录或文件名通配符（逗号分隔，如：cache, @Recycle, raw/*.tmp）";
+      ignoreBtn.textContent = "忽略规则";
+      ignoreBtn.addEventListener("click", () => {
+        showPrompt(
+          `图库「${lib.name}」忽略规则（逗号分隔，支持通配符）`,
+          lib.ignore_patterns || "",
+          async (val) => {
+            await apiJson(`/api/libraries/${lib.id}`, "PATCH", { ignore_patterns: String(val || "").trim() });
+            toast("忽略规则已保存，下次扫描将自动生效");
+            await renderSettingsLibraries();
+          }
+        );
+      });
+
       const scanBtn = document.createElement("button");
       scanBtn.type = "button";
       scanBtn.className = "btn btn-sm";
@@ -2140,7 +2220,7 @@
         });
       });
 
-      ctrl.append(swLbl, scanBtn, delBtn);
+      ctrl.append(swLbl, ignoreBtn, scanBtn, delBtn);
       card.append(main, ctrl);
       list.appendChild(card);
     }
@@ -4186,7 +4266,7 @@
 
     const probes = [
       ["carto", "https://a.basemaps.cartocdn.com/light_all/2/3/1.png"],
-      ["amap", "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=3&y=1&z=2"],
+      ["amap", "https://webrd01.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=6&y=3&z=3"],
       ["arcgis", "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/2/1/3"],
     ];
     let settled = false;
@@ -4306,7 +4386,9 @@
     ctx.fillRect(0, 0, w, h);
 
     const zoom = state.mapCam.zoom;
-    const tz = Math.max(2, Math.min(17, Math.round(zoom)));
+    const srcId = _effectiveMapSource();
+    const minTz = (srcId === "amap" || srcId === "amap_sat") ? 3 : 2;
+    const tz = Math.max(minTz, Math.min(17, Math.round(zoom)));
     const tileScale = 256 * Math.pow(2, zoom - tz);
     const [camLat, camLon] = _mapDisplayLatLon(state.mapCam.lat, state.mapCam.lon);
     const [cxW, cyW] = _latLonToWorldPx(camLat, camLon, zoom);
@@ -4318,7 +4400,6 @@
     const minTy = Math.max(0, Math.floor(topW / tileScale));
     const maxTy = Math.min(Math.pow(2, tz) - 1, Math.floor((topW + h) / tileScale));
     const nTiles = Math.pow(2, tz);
-    const srcId = _effectiveMapSource();
 
     let anyTileOk = false;
     if (srcId !== "offline") {
@@ -7071,8 +7152,10 @@
           enabled: mode !== "off",
           daily_time: $("#sched-time").value || "03:00",
           interval_hours: Number($("#sched-hours").value || 12),
+          daily_scan_mode: $("#sched-daily-mode") ? $("#sched-daily-mode").value : "deep",
           auto_thumb_sm: $("#pipe-thumb-sm").checked,
           auto_thumb_lg: $("#pipe-thumb-lg") ? $("#pipe-thumb-lg").checked : false,
+          auto_meta: $("#pipe-meta") ? $("#pipe-meta").checked : true,
           auto_ai: $("#pipe-ai").checked,
         });
         toast("定时扫描与流水线配置已保存");
@@ -7082,8 +7165,31 @@
       }
     };
     $("#btn-save-sched").addEventListener("click", saveSchedule);
-    [$("#pipe-thumb-sm"), $("#pipe-thumb-lg"), $("#pipe-ai")].filter(Boolean).forEach((el) => {
+    [$("#pipe-thumb-sm"), $("#pipe-thumb-lg"), $("#pipe-meta"), $("#pipe-ai")].filter(Boolean).forEach((el) => {
       el.addEventListener("change", saveSchedule);
+    });
+    const saveWatcherConfig = async () => {
+      try {
+        const res = await apiJson("/api/watcher/config", "PATCH", {
+          enabled: $("#watcher-enabled").checked,
+          debounce_sec: Number($("#watcher-debounce").value || 3),
+        });
+        renderWatcherCard(res, true);
+        toast(res.enabled ? "实时目录监听配置已更新" : "已关闭实时目录监听");
+      } catch (e) {
+        toast(e.message);
+      }
+    };
+    $("#watcher-enabled")?.addEventListener("change", saveWatcherConfig);
+    $("#watcher-debounce")?.addEventListener("change", saveWatcherConfig);
+    $("#btn-watcher-reload")?.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/watcher/reload", "POST", {});
+        renderWatcherCard(res, false);
+        toast("已重建目录监听列表");
+      } catch (e) {
+        toast(e.message);
+      }
     });
     $("#btn-tasks-pause").addEventListener("click", async () => {
       const res = await apiJson("/api/tasks/pause", "POST", {});
@@ -7101,9 +7207,14 @@
       renderTasksPane(false);
     };
     $("#btn-enqueue-scan").addEventListener("click", async (ev) => {
-      await triggerScan("", ev.currentTarget);
+      await triggerScan("", ev.currentTarget, "fast");
       renderTasksPane(false);
     });
+    $("#btn-enqueue-deep-scan")?.addEventListener("click", async (ev) => {
+      await triggerScan("", ev.currentTarget, "deep");
+      renderTasksPane(false);
+    });
+    $("#btn-enqueue-meta")?.addEventListener("click", () => enqueueType("meta_index", "GPS 与实况解析"));
     $("#btn-enqueue-sm").addEventListener("click", () => enqueueType("thumb_sm", "全库缩略图补全"));
     $("#btn-enqueue-lg")?.addEventListener("click", () => enqueueType("thumb_lg", "大图高清缓存"));
     $("#btn-enqueue-ai").addEventListener("click", () => enqueueType("ai_index", "智能识别排队"));

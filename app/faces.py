@@ -321,7 +321,7 @@ class FaceEngine:
                         self._dl_state["active_source"] = src_id
                     try:
                         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
-                            with client.stream("GET", url, headers={"User-Agent": "Folio/2.5"}) as resp:
+                            with client.stream("GET", url, headers={"User-Agent": f"Folio/{app_config.VERSION}"}) as resp:
                                 resp.raise_for_status()
                                 ctype = (resp.headers.get("content-type") or "").lower()
                                 if ctype.startswith("text/html"):

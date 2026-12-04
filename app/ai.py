@@ -80,9 +80,9 @@ def probe_model_mirrors(repo: str, probe_rel: str, timeout: float = 6.0) -> dict
         t0 = time.perf_counter()
         try:
             with httpx.Client(follow_redirects=True, timeout=timeout) as client:
-                r = client.head(url, headers={"User-Agent": "Folio/2.5"})
+                r = client.head(url, headers={"User-Agent": f"Folio/{app_config.VERSION}"})
                 if r.status_code == 405:
-                    r = client.get(url, headers={"User-Agent": "Folio/2.5", "Range": "bytes=0-0"})
+                    r = client.get(url, headers={"User-Agent": f"Folio/{app_config.VERSION}", "Range": "bytes=0-0"})
                 ms = int((time.perf_counter() - t0) * 1000)
                 ct = (r.headers.get("content-type") or "").lower()
                 ok = r.status_code in (200, 206) and not ct.startswith("text/html")
@@ -379,7 +379,7 @@ class AIEngine:
                         self._dl_state["active_source"] = src_id
                     try:
                         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=120.0)) as client:
-                            with client.stream("GET", url, headers={"User-Agent": "Folio/2.2"}) as resp:
+                            with client.stream("GET", url, headers={"User-Agent": f"Folio/{app_config.VERSION}"}) as resp:
                                 resp.raise_for_status()
                                 ctype = (resp.headers.get("content-type") or "").lower()
                                 if ctype.startswith("text/html"):

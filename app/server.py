@@ -35,6 +35,7 @@ from .config import (
     assert_within_allowed_roots,
     is_within,
     norm_abs_path,
+    parse_ignore_patterns,
     volume_root_for,
 )
 from .db import FolioDB
@@ -43,9 +44,11 @@ from .geo import extract_media_gps, reverse_geocode_offline
 from .scanner import Scanner
 from .tasks import TaskManager
 from .thumbs import ThumbEngine, extract_exif_and_media_info, make_cache_key
+from .watcher import DirWatcher
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 INDEX_HTML = os.path.join(STATIC_DIR, "index.html")
+FAVICON_SVG = os.path.join(STATIC_DIR, "favicon.svg")
 
 BROKEN_PLACEHOLDER_SVG = (
     b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 400">'
@@ -261,6 +264,7 @@ def create_app(
     ai: AIEngine | None = None,
     faces: FaceEngine | None = None,
     auth: AuthManager | None = None,
+    watcher: DirWatcher | None = None,
     auto_scan: bool = True,
 ) -> Starlette:
     db_inst = db or FolioDB()
@@ -272,6 +276,7 @@ def create_app(
     tasks_inst = tasks or TaskManager(db_inst, scanner_inst, thumbs_inst, ai=ai_inst, faces=faces_inst)
     if getattr(tasks_inst, "faces", None) is None:
         tasks_inst.faces = faces_inst
+    watcher_inst = watcher or DirWatcher(db_inst, tasks_inst)
 
     def _req_user(request: Request) -> dict[str, Any] | None:
         return getattr(request.state, "user", None)
@@ -351,6 +356,7 @@ def create_app(
             threading.Thread(target=thumbs_inst.cleanup_legacy_disk_lg, name="folio-lg-clean", daemon=True).start()
         tasks_inst.start()
         if auto_scan:
+            watcher_inst.start()
             st = db_inst.get_stats()
             if (st["total_images"] + st["total_videos"]) == 0:
                 tasks_inst.enqueue("scan", scope_path="", title="首次全库初始化扫描", trigger_pipeline=True)
@@ -359,6 +365,8 @@ def create_app(
         try:
             yield
         finally:
+            if watcher is None:
+                watcher_inst.stop()
             if tasks is None:
                 tasks_inst.shutdown()
             if thumbs is None:
@@ -396,6 +404,7 @@ def create_app(
             "scan": scanner_inst.status(),
             "warmup": thumbs_inst.warmup_status(),
             "tasks": tasks_inst.summary(),
+            "watcher": watcher_inst.status(),
             "ai": ai_inst.summary(),
             "faces": faces_inst.summary(),
             "ui_state_enabled": ui_enabled,
@@ -727,6 +736,9 @@ def create_app(
     def _enrich_library(lib: dict[str, Any]) -> dict[str, Any]:
         lib["writable"] = bool(lib["writable"])
         lib["enabled"] = bool(lib["enabled"])
+        raw_ign = str(lib.get("ignore_patterns") or "")
+        lib["ignore_patterns"] = raw_ign
+        lib["ignore_count"] = len(parse_ignore_patterns(raw_ign))
         try:
             vr = volume_root_for(lib["root_path"], allowed_roots=app_config.ALLOWED_ROOTS)
             lib["volume_label"] = app_config.VOLUME_LABELS.get(vr) or os.path.basename(vr) or vr
@@ -755,9 +767,10 @@ def create_app(
             if not os.path.isdir(resolved):
                 raise FileNotFoundError(f"目录不存在：{resolved}")
             writable = bool(body.get("writable", True))
-            lib = db_inst.add_library(resolved, name=body.get("name"), writable=writable)
-            lib["writable"] = bool(lib["writable"])
-            lib["enabled"] = bool(lib["enabled"])
+            ignore_patterns = str(body.get("ignore_patterns") or "")
+            lib = db_inst.add_library(resolved, name=body.get("name"), writable=writable, ignore_patterns=ignore_patterns)
+            lib = _enrich_library(lib)
+            watcher_inst.reload_libraries()
             tasks_inst.enqueue(
                 "scan",
                 scope_path=lib["root_path"],
@@ -782,11 +795,12 @@ def create_app(
                 name=body.get("name"),
                 writable=body.get("writable"),
                 enabled=body.get("enabled"),
+                ignore_patterns=body.get("ignore_patterns") if "ignore_patterns" in body else None,
             )
             if not updated:
                 return JSONResponse({"error": "图库不存在"}, status_code=404)
-            updated["writable"] = bool(updated["writable"])
-            updated["enabled"] = bool(updated["enabled"])
+            updated = _enrich_library(updated)
+            watcher_inst.reload_libraries()
             if body.get("enabled") is True:
                 scanner_inst.start_async(scope_path=updated["root_path"])
             return JSONResponse({"library": updated})
@@ -799,6 +813,8 @@ def create_app(
             return deny
         lib_id = int(request.path_params["lib_id"])
         ok = db_inst.delete_library(lib_id)
+        if ok:
+            watcher_inst.reload_libraries()
         return JSONResponse({"deleted": ok})
 
     # --- Custom Albums (相册) ---
@@ -1331,17 +1347,23 @@ def create_app(
         except Exception:
             body = {}
         try:
-            scope = norm_abs_path(body.get("path", ""))
-            res = await asyncio.to_thread(tasks_inst.run_scan_fast, scope, True, 0.65)
+            scope = norm_abs_path(body.get("path", "")) if isinstance(body, dict) else ""
+            mode = str(body.get("mode", "fast")) if isinstance(body, dict) else "fast"
+            res = await asyncio.to_thread(tasks_inst.run_scan_fast, scope, True, 0.65, mode)
             return JSONResponse(res)
         except Exception as exc:
             return _err_response(exc)
 
     async def api_scan_status(_request: Request) -> JSONResponse:
-        return JSONResponse({"scan": scanner_inst.status(), "warmup": thumbs_inst.warmup_status(), "tasks": tasks_inst.summary()})
+        return JSONResponse({
+            "scan": scanner_inst.status(),
+            "warmup": thumbs_inst.warmup_status(),
+            "tasks": tasks_inst.summary(),
+            "watcher": watcher_inst.status(),
+        })
 
     async def api_tasks_list(_request: Request) -> JSONResponse:
-        return JSONResponse(tasks_inst.status())
+        return JSONResponse({**tasks_inst.status(), "watcher": watcher_inst.status()})
 
     async def api_tasks_enqueue(request: Request) -> JSONResponse:
         deny = _require_admin(request)
@@ -1352,8 +1374,9 @@ def create_app(
             jtype = body.get("job_type", "scan")
             scope = norm_abs_path(body.get("scope_path", ""))
             if str(jtype or "").strip() == "scan":
+                mode = str(body.get("mode", "fast"))
                 res = await asyncio.to_thread(
-                    tasks_inst.run_scan_fast, scope, bool(body.get("trigger_pipeline", True)), 0.35
+                    tasks_inst.run_scan_fast, scope, bool(body.get("trigger_pipeline", True)), 0.35, mode
                 )
                 return JSONResponse(
                     {
@@ -1375,6 +1398,30 @@ def create_app(
             return JSONResponse({"job": job})
         except Exception as exc:
             return _err_response(exc)
+
+    async def api_watcher_status(request: Request) -> JSONResponse:
+        deny = _require_admin(request)
+        if deny:
+            return deny
+        return JSONResponse(watcher_inst.status())
+
+    async def api_watcher_config_patch(request: Request) -> JSONResponse:
+        deny = _require_admin(request)
+        if deny:
+            return deny
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            return JSONResponse(watcher_inst.update_config(body))
+        except Exception as exc:
+            return _err_response(exc)
+
+    async def api_watcher_reload(request: Request) -> JSONResponse:
+        deny = _require_admin(request)
+        if deny:
+            return deny
+        return JSONResponse(watcher_inst.reload_libraries())
 
     async def api_tasks_promote(request: Request) -> JSONResponse:
         deny = _require_admin(request)
@@ -2518,8 +2565,12 @@ def create_app(
     async def index_page(_request: Request) -> FileResponse:
         return FileResponse(INDEX_HTML, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
+    async def favicon_ico(_request: Request) -> FileResponse:
+        return FileResponse(FAVICON_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
     routes = [
         Route("/", index_page),
+        Route("/favicon.ico", favicon_ico, methods=["GET"]),
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/ui-state", api_ui_state_get, methods=["GET"]),
         Route("/api/ui-state", api_ui_state_save, methods=["PUT", "POST"]),
@@ -2566,6 +2617,9 @@ def create_app(
         Route("/api/trash/empty", api_trash_empty, methods=["POST"]),
         Route("/api/scan", api_scan, methods=["POST"]),
         Route("/api/scan/status", api_scan_status, methods=["GET"]),
+        Route("/api/watcher/status", api_watcher_status, methods=["GET"]),
+        Route("/api/watcher/config", api_watcher_config_patch, methods=["PATCH"]),
+        Route("/api/watcher/reload", api_watcher_reload, methods=["POST"]),
         Route("/api/tasks", api_tasks_list, methods=["GET"]),
         Route("/api/tasks/enqueue", api_tasks_enqueue, methods=["POST"]),
         Route("/api/tasks/reorder", api_tasks_reorder, methods=["POST"]),

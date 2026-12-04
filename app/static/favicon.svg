@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .bg { fill: #12151A; stroke: rgba(255, 255, 255, 0.16); stroke-width: 1.5; }
+    @media (prefers-color-scheme: dark) {
+      .bg { stroke: rgba(236, 238, 242, 0.28); }
+    }
+  </style>
+  <rect class="bg" x="4" y="4" width="56" height="56" rx="14" />
+  <rect x="8.5" y="8.5" width="47" height="47" rx="10" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+  <path
+    d="M21 18h23v5.5H27.2v6.6h13.6v5.2H27.2V46H21V18z"
+    fill="#FFFFFF"
+  />
+</svg>

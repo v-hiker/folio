@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS libraries (
     root_path TEXT UNIQUE NOT NULL,
     writable INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
+    ignore_patterns TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS directories (
     name_sort TEXT NOT NULL,
     depth INTEGER NOT NULL,
     mtime REAL NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
     direct_images INTEGER NOT NULL DEFAULT 0,
     direct_videos INTEGER NOT NULL DEFAULT 0,
     total_images INTEGER NOT NULL DEFAULT 0,
@@ -369,6 +371,14 @@ class FolioDB:
             c.execute("CREATE INDEX IF NOT EXISTS idx_media_live ON media(live_type)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_media_gps ON media(gps_lat, gps_lon)")
 
+            lib_cols = {r["name"] for r in c.execute("PRAGMA table_info(libraries)").fetchall()}
+            if "ignore_patterns" not in lib_cols:
+                c.execute("ALTER TABLE libraries ADD COLUMN ignore_patterns TEXT NOT NULL DEFAULT ''")
+
+            dir_cols = {r["name"] for r in c.execute("PRAGMA table_info(directories)").fetchall()}
+            if "mtime_ns" not in dir_cols:
+                c.execute("ALTER TABLE directories ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0")
+
             album_cols = {r["name"] for r in c.execute("PRAGMA table_info(albums)").fetchall()}
             if "owner_user_id" not in album_cols:
                 c.execute("ALTER TABLE albums ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0")
@@ -623,9 +633,16 @@ class FolioDB:
                     best = lib
         return best
 
-    def add_library(self, root_path: str, name: str | None = None, writable: bool = True) -> dict[str, Any]:
+    def add_library(
+        self,
+        root_path: str,
+        name: str | None = None,
+        writable: bool = True,
+        ignore_patterns: str = "",
+    ) -> dict[str, Any]:
         norm = norm_abs_path(root_path)
         lib_name = (name or "").strip() or os.path.basename(norm) or norm
+        clean_ignore = (ignore_patterns or "").strip()
         with self._write_lock:
             c = self.conn()
             for existing in c.execute("SELECT id, root_path FROM libraries").fetchall():
@@ -634,8 +651,8 @@ class FolioDB:
                 if is_within(norm, existing["root_path"]) or is_within(existing["root_path"], norm):
                     raise ValueError(f"与已有图库目录存在包含重叠：{existing['root_path']}")
             cur = c.execute(
-                "INSERT INTO libraries(name, root_path, writable, enabled, created_at) VALUES (?, ?, ?, 1, ?)",
-                (lib_name, norm, 1 if writable else 0, time.time()),
+                "INSERT INTO libraries(name, root_path, writable, enabled, ignore_patterns, created_at) VALUES (?, ?, ?, 1, ?, ?)",
+                (lib_name, norm, 1 if writable else 0, clean_ignore, time.time()),
             )
             c.commit()
             return self.get_library(int(cur.lastrowid))  # type: ignore[return-value]
@@ -646,6 +663,7 @@ class FolioDB:
         name: str | None = None,
         writable: bool | None = None,
         enabled: bool | None = None,
+        ignore_patterns: str | None = None,
     ) -> dict[str, Any] | None:
         with self._write_lock:
             c = self.conn()
@@ -655,9 +673,14 @@ class FolioDB:
             new_name = (name or "").strip() or cur["name"]
             new_w = (1 if writable else 0) if writable is not None else int(cur["writable"])
             new_e = (1 if enabled else 0) if enabled is not None else int(cur["enabled"])
+            new_ign = (
+                str(ignore_patterns).strip()
+                if ignore_patterns is not None
+                else str(cur.get("ignore_patterns") or "")
+            )
             c.execute(
-                "UPDATE libraries SET name=?, writable=?, enabled=? WHERE id=?",
-                (new_name, new_w, new_e, int(lib_id)),
+                "UPDATE libraries SET name=?, writable=?, enabled=?, ignore_patterns=? WHERE id=?",
+                (new_name, new_w, new_e, new_ign, int(lib_id)),
             )
             if new_e == 0:
                 c.execute("DELETE FROM media WHERE library_id=?", (int(lib_id),))
@@ -673,6 +696,45 @@ class FolioDB:
             c.execute("DELETE FROM media WHERE library_id=?", (int(lib_id),))
             c.commit()
             return cur.rowcount > 0
+
+    def list_dir_states_in_scope(
+        self,
+        lib_id: int,
+        scope_path: str,
+        is_lib_root: bool,
+    ) -> dict[str, dict[str, Any]]:
+        """Load cached directory metadata for fast mtime_ns pruning and diffing."""
+        c = self.conn()
+        cols = (
+            "path, parent_path, name, name_sort, depth, mtime, mtime_ns, "
+            "direct_subdirs, direct_images, direct_videos, total_images, total_videos, "
+            "total_bytes, latest_mtime, cover_media_ids"
+        )
+        if is_lib_root:
+            rows = c.execute(
+                f"SELECT {cols} FROM directories WHERE library_id = ?",
+                (int(lib_id),),
+            ).fetchall()
+        else:
+            pat, esc = like_prefix_bounds(scope_path)
+            rows = c.execute(
+                f"SELECT {cols} FROM directories WHERE library_id = ? AND (path = ? OR path LIKE ? ESCAPE '{esc}')",
+                (int(lib_id), scope_path, pat),
+            ).fetchall()
+        return {str(r["path"]): dict(r) for r in rows}
+
+    def list_indexed_dirs_for_enabled_libraries(self) -> list[dict[str, Any]]:
+        """Return indexed directories across enabled libraries ordered top-down."""
+        rows = self.conn().execute(
+            """
+            SELECT d.path, d.library_id, l.root_path, l.ignore_patterns
+            FROM directories d
+            JOIN libraries l ON l.id = d.library_id
+            WHERE l.enabled = 1
+            ORDER BY d.depth ASC, d.path ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # --- Media & Directory Lookup ---
     def get_media_by_id(self, media_id: int) -> dict[str, Any] | None:
@@ -2656,6 +2718,100 @@ class FolioDB:
             params,
         ).fetchall()
         return [(int(r["id"]), str(r["rel_path"]), str(r["kind"] or "image")) for r in rows]
+
+    def get_meta_unchecked_media(
+        self,
+        scope_path: str = "",
+        media_ids: list[int] | None = None,
+        limit: int = 200000,
+    ) -> list[tuple[int, str, str, int, int, int, str]]:
+        """Return `(id, rel_path, kind, size, live_checked, gps_checked, live_type)` needing deferred GPS or Motion Photo probing."""
+        c = self.conn()
+        unchecked_cond = "(m.gps_checked = 0 OR (m.kind = 'image' AND m.live_checked = 0 AND m.live_type != 'apple'))"
+        if media_ids is not None:
+            clean_ids = [int(x) for x in media_ids]
+            if not clean_ids:
+                return []
+            out: list[tuple[int, str, str, int, int, int, str]] = []
+            for start in range(0, len(clean_ids), 500):
+                chunk = clean_ids[start:start + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = c.execute(
+                    f"""
+                    SELECT m.id, m.rel_path, m.kind, m.size, m.live_checked, m.gps_checked, m.live_type
+                    FROM media m
+                    JOIN libraries l ON l.id = m.library_id AND l.enabled = 1
+                    WHERE m.id IN ({ph}) AND {unchecked_cond}
+                    ORDER BY m.dir_path ASC, m.id ASC
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    out.append((
+                        int(r["id"]),
+                        str(r["rel_path"]),
+                        str(r["kind"] or "image"),
+                        int(r["size"] or 0),
+                        int(r["live_checked"] or 0),
+                        int(r["gps_checked"] or 0),
+                        str(r["live_type"] or ""),
+                    ))
+            out.sort(key=lambda x: (x[1], x[0]))
+            return out
+
+        where = ["l.enabled = 1", unchecked_cond]
+        params: list[Any] = []
+        norm = norm_abs_path(scope_path)
+        if norm:
+            pat, esc = like_prefix_bounds(norm)
+            where.append(f"(m.dir_path = ? OR m.dir_path LIKE ? ESCAPE '{esc}')")
+            params.extend([norm, pat])
+        params.append(max(1, int(limit)))
+        rows = c.execute(
+            f"""
+            SELECT m.id, m.rel_path, m.kind, m.size, m.live_checked, m.gps_checked, m.live_type
+            FROM media m
+            JOIN libraries l ON l.id = m.library_id
+            WHERE {' AND '.join(where)}
+            ORDER BY m.dir_path ASC, m.id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [
+            (
+                int(r["id"]),
+                str(r["rel_path"]),
+                str(r["kind"] or "image"),
+                int(r["size"] or 0),
+                int(r["live_checked"] or 0),
+                int(r["gps_checked"] or 0),
+                str(r["live_type"] or ""),
+            )
+            for r in rows
+        ]
+
+    def update_media_live_batch(
+        self,
+        updates: list[tuple[str, int, int, int, int]],
+    ) -> None:
+        """Batch commit `(live_type, live_video_offset, live_video_size, live_checked, media_id)` without overwriting Apple pairs."""
+        if not updates:
+            return
+        with self._write_lock:
+            c = self.conn()
+            c.executemany(
+                """
+                UPDATE media
+                SET live_type = CASE WHEN live_type = 'apple' THEN live_type ELSE ? END,
+                    live_video_offset = CASE WHEN live_type = 'apple' THEN live_video_offset ELSE ? END,
+                    live_video_size = CASE WHEN live_type = 'apple' THEN live_video_size ELSE ? END,
+                    live_checked = ?
+                WHERE id = ?
+                """,
+                updates,
+            )
+            c.commit()
 
     def get_map_summary(self, allowed_lib_ids: set[int] | None = None) -> dict[str, Any]:
         c = self.conn()

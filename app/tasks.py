@@ -13,10 +13,11 @@ from .ai import AIEngine
 from .config import get_tz, norm_abs_path, now_iso
 from .db import FolioDB
 from .geo import extract_media_gps
+from .livephoto import LIVE_IMAGE_EXTS, detect_embedded_motion_photo
 from .scanner import Scanner
 from .thumbs import ThumbEngine, make_cache_key
 
-VALID_JOB_TYPES = {"scan", "thumb_sm", "thumb_lg", "ai_index", "gps_index", "face_index"}
+VALID_JOB_TYPES = {"scan", "thumb_sm", "thumb_lg", "ai_index", "gps_index", "meta_index", "face_index"}
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 DEFAULT_SCHEDULE: dict[str, Any] = {
@@ -24,8 +25,11 @@ DEFAULT_SCHEDULE: dict[str, Any] = {
     "mode": "daily",          # "off" | "daily" | "interval"
     "daily_time": "03:00",
     "interval_hours": 12,
+    "daily_scan_mode": "deep",
+    "interval_scan_mode": "fast",
     "auto_thumb_sm": True,    # Stage 2: thumbnail generation for new files
     "auto_thumb_lg": False,   # Stage 3: 2048px cache for >2MB new images
+    "auto_meta": True,        # Stage 2.5: deferred GPS & embedded Motion Photo probe
     "auto_ai": False,         # Stage 4: v2.2 AI multimodal queue hook
 }
 
@@ -109,7 +113,13 @@ class TaskManager:
             except (TypeError, ValueError) as exc:
                 raise ValueError("间隔小时数必须为 1~168 之间的整数") from exc
             cur["interval_hours"] = hrs
-        for key in ("auto_thumb_sm", "auto_thumb_lg", "auto_ai"):
+        for key in ("daily_scan_mode", "interval_scan_mode"):
+            if key in patch:
+                sm = str(patch[key]).strip().lower()
+                if sm not in ("fast", "deep"):
+                    raise ValueError("扫描模式须为 fast 或 deep")
+                cur[key] = sm
+        for key in ("auto_thumb_sm", "auto_thumb_lg", "auto_meta", "auto_ai"):
             if key in patch:
                 cur[key] = bool(patch[key])
         self.db.set_kv("schedule_config", json.dumps(cur, ensure_ascii=False))
@@ -190,6 +200,9 @@ class TaskManager:
             "thumb_sm": "生成网格缩略图缓存 (480px WebP)",
             "thumb_lg": "预缓存高清预览图 (2048px WebP)",
             "ai_index": f"智能识别特征提取{f' ({os.path.basename(scope_path)})' if scope_path else ' (SigLIP 2)'}",
+            "gps_index": f"GPS 地理位置解析{f' ({os.path.basename(scope_path)})' if scope_path else ' (全库存量)'}",
+            "meta_index": f"GPS 与实况元数据解析{f' ({os.path.basename(scope_path)})' if scope_path else ''}",
+            "face_index": f"人脸识别与人物聚类{f' ({os.path.basename(scope_path)})' if scope_path else ''}",
         }
         payload: dict[str, Any] = {"trigger_pipeline": bool(trigger_pipeline)}
         if extra_payload:
@@ -227,14 +240,85 @@ class TaskManager:
             self._wake_event.set()
         return self.db.get_task_job(job_id)
 
+    def _is_root_like_scope(self, norm_scope: str) -> bool:
+        if not norm_scope:
+            return True
+        return any(norm_scope == str(lib.get("root_path") or "") for lib in self.db.list_libraries(only_enabled=True))
+
+    def _format_scan_done_msg(self, res: dict[str, Any], eff_mode: str) -> str:
+        scanned = int(res.get("files_scanned", 0))
+        skipped = int(res.get("dirs_skipped", 0))
+        new_ids = list(res.get("new_media_ids") or [])
+        deleted = int(res.get("files_deleted", 0))
+        elapsed = res.get("elapsed_sec", 0.0)
+        mode_lbl = "深度校验" if eff_mode == "deep" else "快速增量"
+        parts = [f"{mode_lbl}扫描 {scanned} 项"]
+        if skipped > 0:
+            parts.append(f"跳过 {skipped} 个未变目录")
+        delta = f"新增/变更 {len(new_ids)}"
+        if deleted > 0:
+            delta += f" · 移除 {deleted}"
+        parts.append(f"{delta} ({elapsed}s)")
+        return "，".join(parts)
+
+    def _dispatch_post_scan_pipeline(
+        self,
+        scope_path: str,
+        new_ids: list[int],
+        deferred_ids: list[int],
+        *,
+        preempt: bool = True,
+    ) -> None:
+        cfg = self.get_schedule()
+        if new_ids:
+            if cfg.get("auto_thumb_sm", True):
+                self.enqueue(
+                    "thumb_sm",
+                    scope_path=scope_path,
+                    media_ids=new_ids,
+                    title=f"新扫描缩略图 ({len(new_ids)} 项)",
+                    priority=320,
+                    preempt=preempt,
+                )
+            if cfg.get("auto_thumb_lg", False):
+                self.enqueue(
+                    "thumb_lg",
+                    scope_path=scope_path,
+                    media_ids=new_ids,
+                    title=f"新扫描高清预览缓存 ({len(new_ids)} 项)",
+                    priority=310,
+                    preempt=preempt,
+                )
+            if cfg.get("auto_ai", False):
+                self.enqueue(
+                    "ai_index",
+                    scope_path=scope_path,
+                    media_ids=new_ids,
+                    title=f"新扫描智能识别 ({len(new_ids)} 项)",
+                    priority=300,
+                    preempt=preempt,
+                )
+        if deferred_ids and cfg.get("auto_meta", True):
+            self.enqueue(
+                "meta_index",
+                scope_path=scope_path,
+                media_ids=deferred_ids,
+                title=f"新扫描 GPS/实况解析 ({len(deferred_ids)} 项)",
+                priority=290,
+                preempt=False,
+            )
+        self.thumbs.start_background_cover_warmup()
+
     def run_scan_fast(
         self,
         scope_path: str = "",
         trigger_pipeline: bool = True,
         sync_wait_sec: float = 0.65,
+        mode: str = "fast",
     ) -> dict[str, Any]:
         """Run directory or full incremental scan immediately on an independent fast lane without waiting behind heavy tasks."""
         norm_scope = norm_abs_path(scope_path or "")
+        eff_mode = "deep" if str(mode or "fast").strip().lower() == "deep" else "fast"
         with self._scan_launch_lock:
             if self._scan_active or self.scanner._run_lock.locked():
                 return {
@@ -249,67 +333,59 @@ class TaskManager:
             self.scanner._update_status(
                 running=True,
                 scope_path=norm_scope,
+                mode=eff_mode,
                 phase="walking",
                 dirs_scanned=0,
+                dirs_skipped=0,
                 files_scanned=0,
+                files_unchanged=0,
+                files_written=0,
+                files_deleted=0,
                 new_files=0,
                 elapsed_sec=0.0,
                 last_error=None,
             )
 
-        title = f"目录增量扫描 ({os.path.basename(norm_scope)})" if norm_scope else "目录增量扫描 (全库)"
+        mode_tag = "深度校验" if eff_mode == "deep" else "快速增量"
+        title = f"目录{mode_tag} ({os.path.basename(norm_scope)})" if norm_scope else f"全库{mode_tag}"
         job = self.db.create_task_job(
             job_type="scan",
             title=title,
             scope_path=norm_scope,
             total=0,
-            payload={"trigger_pipeline": bool(trigger_pipeline), "fast_lane": True},
+            payload={"trigger_pipeline": bool(trigger_pipeline), "fast_lane": True, "mode": eff_mode},
             status="running",
-            message="快速增量扫描中…",
+            message=f"{mode_tag}扫描中…",
             priority=450 if norm_scope else 350,
         )
         jid = int(job["id"])
         done_evt = threading.Event()
         result_box: dict[str, Any] = {}
+        defer_probes: bool | None = True if self._is_root_like_scope(norm_scope) else None
 
         def _runner() -> None:
             try:
-                res = self.scanner.scan(scope_path=norm_scope)
+                with self.thumbs.yield_warmup():
+                    res = self.scanner.scan(
+                        scope_path=norm_scope,
+                        mode=eff_mode,
+                        defer_heavy_probes=defer_probes,
+                    )
                 scanned = int(res.get("files_scanned", 0))
                 new_ids = list(res.get("new_media_ids") or [])
-                elapsed = res.get("elapsed_sec", 0.0)
+                deferred_ids = list(res.get("deferred_probe_ids") or [])
                 self.db.update_task_job(
                     jid,
                     status="done",
                     progress=scanned,
                     total=scanned,
-                    message=f"已扫描 {scanned} 项，发现 {len(new_ids)} 个新增/变更 ({elapsed}s)",
+                    message=self._format_scan_done_msg(res, eff_mode),
                     finished_at=time.time(),
                 )
                 if new_ids:
                     self.thumbs.prioritize_media_ids(new_ids[:120])
                 if trigger_pipeline:
-                    cfg = self.get_schedule()
-                    if new_ids:
-                        if cfg.get("auto_thumb_sm", True):
-                            self.enqueue(
-                                "thumb_sm",
-                                scope_path=norm_scope,
-                                media_ids=new_ids,
-                                title=f"新扫描缩略图 ({len(new_ids)} 项)",
-                                priority=320,
-                                preempt=True,
-                            )
-                        if cfg.get("auto_ai", False):
-                            self.enqueue(
-                                "ai_index",
-                                scope_path=norm_scope,
-                                media_ids=new_ids,
-                                title=f"新扫描智能识别 ({len(new_ids)} 项)",
-                                priority=300,
-                                preempt=True,
-                            )
-                    self.thumbs.start_background_cover_warmup()
+                    self._dispatch_post_scan_pipeline(norm_scope, new_ids, deferred_ids, preempt=True)
                 result_box["res"] = res
                 result_box["new_files"] = len(new_ids)
             except Exception as exc:
@@ -334,6 +410,52 @@ class TaskManager:
             "scan": self.scanner.status(),
             "job": latest_job,
         }
+
+    def run_watcher_scan(self, scope_path: str, mode: str = "fast") -> dict[str, Any]:
+        """Execute a lightweight watcher-triggered scan without spamming empty task history."""
+        norm_scope = norm_abs_path(scope_path or "")
+        eff_mode = "deep" if str(mode or "fast").strip().lower() == "deep" else "fast"
+        with self._scan_launch_lock:
+            if self._scan_active or self.scanner._run_lock.locked():
+                return {"busy": True, "started": False}
+            self._scan_active = True
+
+        try:
+            with self.thumbs.yield_warmup():
+                res = self.scanner.scan(
+                    scope_path=norm_scope,
+                    mode=eff_mode,
+                    defer_heavy_probes=(True if self._is_root_like_scope(norm_scope) else None),
+                )
+            scanned = int(res.get("files_scanned", 0))
+            new_ids = list(res.get("new_media_ids") or [])
+            deferred_ids = list(res.get("deferred_probe_ids") or [])
+            deleted = int(res.get("files_deleted", 0))
+            if new_ids or deleted > 0:
+                title = f"实时监听同步 ({os.path.basename(norm_scope) or '全库'})"
+                job = self.db.create_task_job(
+                    job_type="scan",
+                    title=title,
+                    scope_path=norm_scope,
+                    total=scanned,
+                    payload={"trigger_pipeline": True, "watcher": True, "mode": eff_mode},
+                    status="done",
+                    message=self._format_scan_done_msg(res, eff_mode),
+                    priority=450,
+                )
+                self.db.update_task_job(
+                    int(job["id"]),
+                    progress=scanned,
+                    total=scanned,
+                    finished_at=time.time(),
+                )
+                if new_ids:
+                    self.thumbs.prioritize_media_ids(new_ids[:120])
+                self._dispatch_post_scan_pipeline(norm_scope, new_ids, deferred_ids, preempt=False)
+            return {"busy": False, "started": True, "scan": res}
+        finally:
+            with self._scan_launch_lock:
+                self._scan_active = False
 
     def reorder_queued(self, job_ids: list[int]) -> dict[str, Any]:
         self.db.reorder_queued_jobs(job_ids)
@@ -403,7 +525,14 @@ class TaskManager:
                         self.db.set_kv("last_scheduled_day", today)
                         self.db.set_kv("last_scheduled_ts", str(time.time()))
                         self.db.set_kv("last_scheduled_at", now_iso())
-                        self.enqueue("scan", scope_path="", title=f"定时每日扫描 ({today})", trigger_pipeline=True)
+                        dmode = str(cfg.get("daily_scan_mode", "deep"))
+                        self.enqueue(
+                            "scan",
+                            scope_path="",
+                            title=f"定时每日扫描 ({today})",
+                            trigger_pipeline=True,
+                            extra_payload={"mode": dmode},
+                        )
                 elif cfg.get("mode") == "interval":
                     hrs = max(1, int(cfg.get("interval_hours", 12)))
                     last_ts = float(self.db.get_kv("last_scheduled_ts", "0") or 0)
@@ -411,7 +540,14 @@ class TaskManager:
                         self.db.set_kv("last_scheduled_day", today)
                         self.db.set_kv("last_scheduled_ts", str(time.time()))
                         self.db.set_kv("last_scheduled_at", now_iso())
-                        self.enqueue("scan", scope_path="", title=f"定时周期扫描 ({now_dt.strftime('%H:%M')})", trigger_pipeline=True)
+                        imode = str(cfg.get("interval_scan_mode", "fast"))
+                        self.enqueue(
+                            "scan",
+                            scope_path="",
+                            title=f"定时周期扫描 ({now_dt.strftime('%H:%M')})",
+                            trigger_pipeline=True,
+                            extra_payload={"mode": imode},
+                        )
             except Exception:
                 pass
 
@@ -436,7 +572,7 @@ class TaskManager:
 
     def _wait_if_paused_or_fg(self, job_id: int) -> bool:
         while not self._is_cancelled(job_id) and not self._is_preempted(job_id):
-            if not self._paused and not self.thumbs.is_fg_busy():
+            if not self._paused and not self._scan_active and not self.thumbs.is_fg_busy():
                 return True
             time.sleep(0.25)
         return False
@@ -453,7 +589,12 @@ class TaskManager:
         self.db.update_task_job(jid, status="running", started_at=time.time(), message="执行中…")
         try:
             if jt == "scan":
-                self._exec_scan(jid, job["scope_path"], bool(payload.get("trigger_pipeline", True)))
+                self._exec_scan(
+                    jid,
+                    job["scope_path"],
+                    bool(payload.get("trigger_pipeline", True)),
+                    mode=str(payload.get("mode", "fast")),
+                )
             elif jt == "thumb_sm":
                 self._exec_thumbs(jid, tier="sm", media_ids=payload.get("media_ids"))
             elif jt == "thumb_lg":
@@ -462,6 +603,8 @@ class TaskManager:
                 self._exec_ai_index(jid, job["scope_path"], payload.get("media_ids"), payload)
             elif jt == "gps_index":
                 self._exec_gps_index(jid, job["scope_path"], payload.get("media_ids"))
+            elif jt == "meta_index":
+                self._exec_meta_index(jid, job["scope_path"], payload.get("media_ids"))
             elif jt == "face_index":
                 self._exec_face_index(jid, job["scope_path"], payload.get("media_ids"))
 
@@ -479,28 +622,37 @@ class TaskManager:
                 self._running_job_priority = 0
                 self._running_job_type = ""
 
-    def _exec_scan(self, jid: int, scope_path: str, trigger_pipeline: bool) -> None:
-        res = self.scanner.scan(scope_path=scope_path)
+    def _exec_scan(self, jid: int, scope_path: str, trigger_pipeline: bool, mode: str = "fast") -> None:
+        eff_mode = "deep" if str(mode or "fast").strip().lower() == "deep" else "fast"
+        norm_scope = norm_abs_path(scope_path or "")
+        with self._scan_launch_lock:
+            self._scan_active = True
+        try:
+            with self.thumbs.yield_warmup():
+                res = self.scanner.scan(
+                    scope_path=norm_scope,
+                    mode=eff_mode,
+                    defer_heavy_probes=(True if self._is_root_like_scope(norm_scope) else None),
+                )
+        finally:
+            with self._scan_launch_lock:
+                self._scan_active = False
+
         scanned = int(res.get("files_scanned", 0))
         new_ids = list(res.get("new_media_ids") or [])
+        deferred_ids = list(res.get("deferred_probe_ids") or [])
         self.db.update_task_job(
             jid,
             status="done",
             progress=scanned,
             total=scanned,
-            message=f"已扫描 {scanned} 项，发现 {len(new_ids)} 个新增/变更",
+            message=self._format_scan_done_msg(res, eff_mode),
             finished_at=time.time(),
         )
+        if new_ids:
+            self.thumbs.prioritize_media_ids(new_ids[:120])
         if trigger_pipeline:
-            cfg = self.get_schedule()
-            if new_ids:
-                if cfg.get("auto_thumb_sm", True):
-                    self.enqueue("thumb_sm", scope_path=scope_path, media_ids=new_ids, title=f"新扫描缩略图 ({len(new_ids)} 项)", priority=320, preempt=True)
-                if cfg.get("auto_thumb_lg", False):
-                    self.enqueue("thumb_lg", scope_path=scope_path, media_ids=new_ids, title=f"新扫描高清预览缓存 ({len(new_ids)} 项)", priority=310, preempt=True)
-                if cfg.get("auto_ai", False):
-                    self.enqueue("ai_index", scope_path=scope_path, media_ids=new_ids, title=f"新扫描智能识别 ({len(new_ids)} 项)", priority=300, preempt=True)
-            self.thumbs.start_background_cover_warmup()
+            self._dispatch_post_scan_pipeline(norm_scope, new_ids, deferred_ids, preempt=True)
 
     def _exec_thumbs(self, jid: int, tier: str, media_ids: list[int] | None) -> None:
         if tier == "lg":
@@ -730,6 +882,92 @@ class TaskManager:
             progress=done,
             total=total,
             message=f"位置解析完成：共扫描 {done} 项，命中 GPS 坐标 {located} 项（耗时 {total_elapsed:.1f}s）",
+            finished_at=time.time(),
+        )
+
+    def _exec_meta_index(self, jid: int, scope_path: str, media_ids: list[int] | None) -> None:
+        """Deferred background probe for GPS coordinates and embedded Motion Photo payloads."""
+        items = self.db.get_meta_unchecked_media(scope_path=scope_path or "", media_ids=media_ids, limit=200000)
+        total = len(items)
+        if total == 0:
+            self.db.update_task_job(
+                jid,
+                status="done",
+                progress=0,
+                total=0,
+                message="所有目标媒体均已完成 GPS 与实况解析",
+                finished_at=time.time(),
+            )
+            return
+
+        self.db.update_task_job(jid, total=total, progress=0, message=f"准备并发解析 {total} 项 GPS/实况元数据…")
+        done = 0
+        located = 0
+        motions = 0
+        workers = max(2, min(4, self.thumbs.get_thumb_workers()))
+        batch_size = 256
+        t_start = time.monotonic()
+
+        def _probe_meta(item: tuple[int, str, str, int, int, int, str]) -> tuple[int, tuple[float | None, float | None, str] | None, tuple[str, int, int] | None]:
+            mid, rel_path, kind, fsize, live_chk, gps_chk, live_type = item
+            gps_res: tuple[float | None, float | None, str] | None = None
+            live_res: tuple[str, int, int] | None = None
+            if gps_chk == 0:
+                gps_res = extract_media_gps(rel_path, kind)
+            if kind == "image" and live_chk == 0 and live_type != "apple":
+                ext = os.path.splitext(rel_path)[1].lower()
+                if ext in LIVE_IMAGE_EXTS:
+                    off, vsz = detect_embedded_motion_photo(rel_path, fsize)
+                    if off > 0 and vsz > 0:
+                        live_res = ("motion", off, vsz)
+                    else:
+                        live_res = ("", 0, 0)
+                else:
+                    live_res = ("", 0, 0)
+            return mid, gps_res, live_res
+
+        with self.thumbs.yield_warmup():
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="folio-meta") as pool:
+                for start in range(0, total, batch_size):
+                    if not self._wait_if_paused_or_fg(jid):
+                        return
+                    chunk = items[start : start + batch_size]
+                    gps_updates: list[tuple[float | None, float | None, str, int, int]] = []
+                    live_updates: list[tuple[str, int, int, int, int]] = []
+                    for mid, gps_res, live_res in pool.map(_probe_meta, chunk):
+                        if gps_res is not None:
+                            lat, lon, loc = gps_res
+                            gps_updates.append((lat, lon, loc, 1, mid))
+                            if lat is not None and lon is not None:
+                                located += 1
+                        if live_res is not None:
+                            lt, off, vsz = live_res
+                            live_updates.append((lt, off, vsz, 1, mid))
+                            if lt == "motion":
+                                motions += 1
+                    if gps_updates:
+                        self.db.update_media_gps_batch(gps_updates)
+                    if live_updates:
+                        self.db.update_media_live_batch(live_updates)
+                    done += len(chunk)
+                    elapsed = max(0.05, time.monotonic() - t_start)
+                    rate = int(round(done / elapsed))
+                    self.db.update_task_job(
+                        jid,
+                        progress=done,
+                        total=total,
+                        message=f"元数据解析 {done}/{total}（GPS {located} · 实况 {motions} · {rate} 项/秒）",
+                    )
+
+        if self._is_cancelled(jid) or self._is_preempted(jid):
+            return
+        total_elapsed = max(0.05, time.monotonic() - t_start)
+        self.db.update_task_job(
+            jid,
+            status="done",
+            progress=done,
+            total=total,
+            message=f"元数据解析完成：{done} 项（命中 GPS {located} · 实况 {motions} · {total_elapsed:.1f}s）",
             finished_at=time.time(),
         )
 
