@@ -11,6 +11,18 @@ It combines a **native folder tree experience**, **timeline & virtual albums wit
 
 ---
 
+## Previews
+
+| Folder Tree & Masonry Photobook | HDR-Safe Lightbox, EXIF & GPS Drawer |
+| :---: | :---: |
+| ![Folder Tree & Photobook](docs/screenshots/folder-browse.jpg) | ![Lightbox & Info Drawer](docs/screenshots/lightbox-viewer.jpg) |
+
+| Multi-Folder Album Source Manager | Offline GPS Footprint Map & Clustering |
+| :---: | :---: |
+| ![Album Source Management](docs/screenshots/album-sources.jpg) | ![GPS Footprint Map](docs/screenshots/gps-map.jpg) |
+
+---
+
 ## Core Features
 
 - **100k-Scale Indexing & Tiered Caching**

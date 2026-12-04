@@ -11,6 +11,18 @@
 
 ---
 
+## 界面预览
+
+| 文件夹目录树与画册网格 | 全屏看图器与 EXIF / GPS 详情抽屉 |
+| :---: | :---: |
+| ![文件夹目录树与画册网格](docs/screenshots/folder-browse.jpg) | ![全屏看图器与详情抽屉](docs/screenshots/lightbox-viewer.jpg) |
+
+| 相册多文件夹来源统一管理 | 离线 GPS 照片足迹地图与聚类 |
+| :---: | :---: |
+| ![相册多文件夹来源管理](docs/screenshots/album-sources.jpg) | ![离线 GPS 照片足迹地图](docs/screenshots/gps-map.jpg) |
+
+---
+
 ## 核心特性
 
 - **高性能十万级索引与分级缓存**
