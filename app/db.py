@@ -285,6 +285,13 @@ def _lib_scope_sql(alias: str, allowed_lib_ids: set[int] | None) -> tuple[str, l
     return f" AND {alias}.library_id IN ({ph})", ids
 
 
+def _dir_subtree_range_sql(col: str, dir_path: str) -> tuple[str, list[Any]]:
+    norm = norm_abs_path(dir_path)
+    if norm == "/":
+        return f"{col} >= ?", ["/"]
+    return f"({col} = ? OR ({col} >= ? AND {col} < ?))", [norm, norm + "/", norm + "0"]
+
+
 class FolioDB:
     """Thread-safe SQLite v2 store with thread-local read connections and a write lock."""
 
@@ -895,9 +902,10 @@ class FolioDB:
         order: str = "asc",
         allowed_lib_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """Return previous/next sibling directories (with cover thumbnails) under the same parent."""
+        """Return previous/next directories (with cover thumbnails), falling back cross-level within the same library."""
         parent = norm_abs_path(cur_dir.get("parent_path") or "")
         cur_path = norm_abs_path(cur_dir.get("path") or "")
+        cur_lib_id = int(cur_dir.get("library_id") or 0)
         dir_dir = "ASC" if str(order or "asc").lower() != "desc" else "DESC"
         sort_map = {
             "name": f"d.name_sort {dir_dir}",
@@ -909,22 +917,181 @@ class FolioDB:
         lib_sql, lib_params = _lib_scope_sql("d", allowed_lib_ids)
         rows = self.conn().execute(
             f"""
-            SELECT d.path FROM directories d
+            SELECT d.path, d.parent_path, d.library_id,
+                   d.direct_images, d.direct_videos,
+                   d.total_images, d.total_videos
+            FROM directories d
             JOIN libraries l ON l.id = d.library_id AND l.enabled = 1
             WHERE d.parent_path = ?{lib_sql}
             ORDER BY {order_sql}
             """,
             [parent, *lib_params],
         ).fetchall()
-        paths = [str(r["path"]) for r in rows]
+        sib_rows = [dict(r) for r in rows]
+        paths = [str(r["path"]) for r in sib_rows]
         total = len(paths)
         try:
             idx = paths.index(cur_path)
         except ValueError:
-            return {"prev": None, "next": None, "index": 0, "total": total}
-        prev_dir = self.get_directory(paths[idx - 1]) if idx > 0 else None
-        next_dir = self.get_directory(paths[idx + 1]) if idx + 1 < total else None
-        return {"prev": prev_dir, "next": next_dir, "index": idx + 1, "total": total}
+            return {
+                "prev": None,
+                "next": None,
+                "prev_cross_level": False,
+                "next_cross_level": False,
+                "index": 0,
+                "total": total,
+            }
+        prev_dir: dict[str, Any] | None = None
+        next_dir: dict[str, Any] | None = None
+        prev_cross_level = False
+        next_cross_level = False
+
+        def _query_children(
+            p_path: str,
+            require_non_empty: bool = False,
+            lib_id_filter: int | None = cur_lib_id,
+        ) -> list[dict[str, Any]]:
+            non_empty_sql = " AND (d.total_images + d.total_videos) > 0" if require_non_empty else ""
+            lib_filter_sql = " AND d.library_id = ?" if (lib_id_filter and lib_id_filter > 0) else ""
+            q_params: list[Any] = [p_path]
+            if lib_filter_sql:
+                q_params.append(lib_id_filter)
+            q_params.extend(lib_params)
+            c_rows = self.conn().execute(
+                f"""
+                SELECT d.path, d.parent_path, d.library_id,
+                       d.direct_images, d.direct_videos,
+                       d.total_images, d.total_videos
+                FROM directories d
+                JOIN libraries l ON l.id = d.library_id AND l.enabled = 1
+                WHERE d.parent_path = ?{lib_filter_sql}{non_empty_sql}{lib_sql}
+                ORDER BY {order_sql}
+                """,
+                q_params,
+            ).fetchall()
+            return [dict(r) for r in c_rows]
+
+        def _descend_media_dir(start_row: dict[str, Any], side: str) -> str:
+            curr = start_row
+            row_lib = int(curr.get("library_id") or cur_lib_id or 0)
+            if side == "first":
+                for _ in range(16):
+                    if int(curr["direct_images"] or 0) + int(curr["direct_videos"] or 0) > 0:
+                        return str(curr["path"])
+                    children = _query_children(str(curr["path"]), require_non_empty=True, lib_id_filter=row_lib)
+                    if not children:
+                        break
+                    curr = children[0]
+                return str(curr["path"])
+            for _ in range(16):
+                children = _query_children(str(curr["path"]), require_non_empty=True, lib_id_filter=row_lib)
+                if not children:
+                    break
+                curr = children[-1]
+            return str(curr["path"])
+
+        for cand in reversed(sib_rows[:idx]):
+            if int(cand["total_images"] or 0) + int(cand["total_videos"] or 0) <= 0:
+                continue
+            target_path = _descend_media_dir(cand, "last")
+            prev_dir = self.get_directory(target_path)
+            if prev_dir is not None:
+                prev_cross_level = str(target_path) != str(cand["path"])
+                break
+
+        for cand in sib_rows[idx + 1:]:
+            if int(cand["total_images"] or 0) + int(cand["total_videos"] or 0) <= 0:
+                continue
+            target_path = _descend_media_dir(cand, "first")
+            next_dir = self.get_directory(target_path)
+            if next_dir is not None:
+                next_cross_level = str(target_path) != str(cand["path"])
+                break
+
+        if prev_dir is None and parent != "" and cur_lib_id > 0:
+            node_parent = parent
+            for _ in range(16):
+                p_row = self.conn().execute(
+                    """
+                    SELECT d.path, d.parent_path, d.library_id,
+                           d.direct_images, d.direct_videos,
+                           d.total_images, d.total_videos
+                    FROM directories d
+                    WHERE d.path = ?
+                    """,
+                    (node_parent,),
+                ).fetchone()
+                if p_row is None or int(p_row["library_id"]) != cur_lib_id:
+                    break
+                if int(p_row["direct_images"] or 0) + int(p_row["direct_videos"] or 0) > 0:
+                    prev_dir = self.get_directory(str(p_row["path"]))
+                    prev_cross_level = prev_dir is not None
+                    break
+                gp_path = norm_abs_path(p_row["parent_path"] or "")
+                if not gp_path:
+                    break
+                p_sibs = _query_children(gp_path, require_non_empty=False)
+                p_paths = [str(r["path"]) for r in p_sibs]
+                try:
+                    p_idx = p_paths.index(str(p_row["path"]))
+                except ValueError:
+                    break
+                for cand in reversed(p_sibs[:p_idx]):
+                    if int(cand["total_images"] or 0) + int(cand["total_videos"] or 0) <= 0:
+                        continue
+                    target_path = _descend_media_dir(cand, "last")
+                    prev_dir = self.get_directory(target_path)
+                    if prev_dir is not None:
+                        prev_cross_level = True
+                        break
+                if prev_dir is not None:
+                    break
+                node_parent = gp_path
+
+        if next_dir is None and parent != "" and cur_lib_id > 0:
+            node_parent = parent
+            for _ in range(16):
+                p_row = self.conn().execute(
+                    """
+                    SELECT d.path, d.parent_path, d.library_id,
+                           d.direct_images, d.direct_videos,
+                           d.total_images, d.total_videos
+                    FROM directories d
+                    WHERE d.path = ?
+                    """,
+                    (node_parent,),
+                ).fetchone()
+                if p_row is None or int(p_row["library_id"]) != cur_lib_id:
+                    break
+                gp_path = norm_abs_path(p_row["parent_path"] or "")
+                if not gp_path:
+                    break
+                p_sibs = _query_children(gp_path, require_non_empty=False)
+                p_paths = [str(r["path"]) for r in p_sibs]
+                try:
+                    p_idx = p_paths.index(str(p_row["path"]))
+                except ValueError:
+                    break
+                for cand in p_sibs[p_idx + 1:]:
+                    if int(cand["total_images"] or 0) + int(cand["total_videos"] or 0) <= 0:
+                        continue
+                    target_path = _descend_media_dir(cand, "first")
+                    next_dir = self.get_directory(target_path)
+                    if next_dir is not None:
+                        next_cross_level = True
+                        break
+                if next_dir is not None:
+                    break
+                node_parent = gp_path
+
+        return {
+            "prev": prev_dir,
+            "next": next_dir,
+            "prev_cross_level": prev_cross_level,
+            "next_cross_level": next_cross_level,
+            "index": idx + 1,
+            "total": total,
+        }
 
     def list_media(
         self,
@@ -1472,7 +1639,12 @@ class FolioDB:
             c.commit()
             return self.get_album(int(cur.lastrowid))  # type: ignore[return-value]
 
-    def get_album(self, album_id: int, allowed_lib_ids: set[int] | None = None) -> dict[str, Any] | None:
+    def get_album(
+        self,
+        album_id: int,
+        allowed_lib_ids: set[int] | None = None,
+        compute_source_count: bool = True,
+    ) -> dict[str, Any] | None:
         row = self.conn().execute(
             """
             SELECT a.*, COUNT(am.media_id) AS item_count
@@ -1486,9 +1658,11 @@ class FolioDB:
         if row is None:
             return None
         d = dict(row)
-        d["source_count"] = self._compute_album_source_counts(
-            [int(album_id)], allowed_lib_ids=allowed_lib_ids
-        ).get(int(album_id), 0)
+        d["source_count"] = (
+            self._compute_album_source_counts([int(album_id)], allowed_lib_ids=allowed_lib_ids).get(int(album_id), 0)
+            if compute_source_count
+            else 0
+        )
         cid = d.get("cover_media_id")
         if cid is None:
             first = self.conn().execute(
@@ -1519,9 +1693,8 @@ class FolioDB:
         sd = norm_abs_path(source_dir)
         if sd:
             if source_recursive:
-                pat, esc = like_prefix_bounds(sd)
-                src_sql = f" AND (m.dir_path = ? OR m.dir_path LIKE ? ESCAPE '{esc}')"
-                src_params = [sd, pat]
+                sub_sql, src_params = _dir_subtree_range_sql("m.dir_path", sd)
+                src_sql = f" AND {sub_sql}"
             else:
                 src_sql = " AND m.dir_path = ?"
                 src_params = [sd]
@@ -1630,15 +1803,15 @@ class FolioDB:
 
         c = self.conn()
         if recursive:
-            pat, esc = like_prefix_bounds(norm)
+            sub_sql, sub_params = _dir_subtree_range_sql("m.dir_path", norm)
             rows = c.execute(
                 f"""
                 SELECT m.id FROM media m
                 JOIN libraries l ON l.id = m.library_id AND l.enabled = 1
-                WHERE (m.dir_path = ? OR m.dir_path LIKE ? ESCAPE '{esc}'){lib_sql}
+                WHERE {sub_sql}{lib_sql}
                 ORDER BY m.dir_path ASC, m.name_sort ASC
                 """,
-                [norm, pat, *lib_params],
+                [*sub_params, *lib_params],
             ).fetchall()
         else:
             rows = c.execute(
@@ -1740,9 +1913,7 @@ class FolioDB:
                 dir_total = album_count
 
             if rec:
-                pat, esc = like_prefix_bounds(dp)
-                match_sql = f"(m.dir_path = ? OR m.dir_path LIKE ? ESCAPE '{esc}')"
-                match_params: list[Any] = [dp, pat]
+                match_sql, match_params = _dir_subtree_range_sql("m.dir_path", dp)
             else:
                 match_sql = "m.dir_path = ?"
                 match_params = [dp]
@@ -1862,9 +2033,7 @@ class FolioDB:
                     ).fetchall()
                 ]
                 if target_rec:
-                    pat, esc = like_prefix_bounds(target_dp)
-                    match_sql = f"(m.dir_path = ? OR m.dir_path LIKE ? ESCAPE '{esc}')"
-                    match_params: list[Any] = [target_dp, pat]
+                    match_sql, match_params = _dir_subtree_range_sql("m.dir_path", target_dp)
                 else:
                     match_sql = "m.dir_path = ?"
                     match_params = [target_dp]

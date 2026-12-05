@@ -14,6 +14,7 @@
   const UI_MEDIA_KINDS = ["all", "image", "video", "live"];
   const UI_COVER_STYLES = ["single", "collage"];
   const UI_RECENT_SUBS = ["dirs", "files"];
+  const UI_ALBUM_VIEW_MODES = ["photos", "sources"];
   const UI_SEARCH_MODES = ["name", "ai"];
   const UI_PREVIEW_MODES = ["off", "bottom", "left", "right"];
   const UI_READER_WIDTHS = ["720px", "960px", "1200px", "100%"];
@@ -110,6 +111,7 @@
       coverStyle: pickEnum(raw.coverStyle, UI_COVER_STYLES, "single"),
       gridSize: clampGridSize(raw.gridSize),
       recentSub: pickEnum(raw.recentSub, UI_RECENT_SUBS, "dirs"),
+      albumViewMode: pickEnum(raw.albumViewMode, UI_ALBUM_VIEW_MODES, "photos"),
       curAlbumId: Number.isFinite(Number(raw.curAlbumId)) && Number(raw.curAlbumId) > 0 ? Number(raw.curAlbumId) : null,
       curPersonId: Number.isFinite(Number(raw.curPersonId)) && Number(raw.curPersonId) > 0 ? Number(raw.curPersonId) : null,
       mapLocation: typeof raw.mapLocation === "string" && raw.mapLocation ? raw.mapLocation : null,
@@ -217,6 +219,11 @@
     curAlbum: null,
     albumSources: [],
     albumSourceFilter: null,
+    albumViewMode: pickEnum(localStorage.getItem("folio_album_view_mode"), UI_ALBUM_VIEW_MODES, "photos"),
+    albumCache: { albumId: null, sourcesLoaded: false, allPhotos: null, bySource: new Map(), sourcesScrollY: 0 },
+    albumTreeFilter: "",
+    albumSourceGridState: { query: "", sort: "name" },
+    albumSourceModalState: { query: "", tab: "all", sort: "grouped", selectedKeys: new Set() },
     curPersonId: null,
     curPerson: null,
     peopleList: [],
@@ -245,13 +252,15 @@
     hasMore: false,
     loadingMore: false,
     curDir: null,
-    siblings: { prev: null, next: null, index: 0, total: 0 },
+    siblings: { prev: null, next: null, prev_cross_level: false, next_cross_level: false, index: 0, total: 0 },
     subdirs: [],
     media: [],
     totalMedia: 0,
     // Selection
     selectMode: false,
     selectedIds: new Set(),
+    selectedDirs: new Set(),
+    lastSelectedDirIdx: -1,
     // Tree
     treeChildren: new Map(),
     treeExpanded: new Set([""]),
@@ -288,7 +297,9 @@
     font: pickEnum(localStorage.getItem("folio_font") || "editorial", UI_FONTS, "editorial"),
     density: pickEnum(localStorage.getItem("folio_density") || "comfortable", UI_DENSITIES, "comfortable"),
     lbTranscode: false,
+    lbTranscodeMode: "auto",
     lbTranscodeSeek: 0,
+    vpScrubbing: false,
     lbPreviewMode: pickEnum(localStorage.getItem("folio_preview_mode") || "off", UI_PREVIEW_MODES, "off"),
     lbLastPreviewPos: pickEnum(localStorage.getItem("folio_last_preview_pos") || "bottom", ["bottom", "left", "right"], "bottom"),
     lbStripHover: false,
@@ -343,17 +354,398 @@
     return 2 * 1024 * 1024;
   }
 
-  // --- 4-Slot Abortable Priority Thumbnail Queue (reserves 2 HTTP/1.1 sockets + instant cancel on click) ---
+  // --- LAN-First Streaming Batch Thumbnails + Shared Memory LRU + IndexedDB Cache ---
+  const BROKEN_THUMB_SVG_URI =
+    "data:image/svg+xml;charset=utf-8," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 400">' +
+        '<rect width="320" height="400" fill="#F1F3F5"/>' +
+        '<rect x="24" y="24" width="272" height="352" rx="6" fill="none" stroke="#D5DAE1" stroke-width="2"/>' +
+        '<path d="M120 175h80v55h-80z" fill="none" stroke="#9AA3AF" stroke-width="3"/>' +
+        '<circle cx="144" cy="194" r="7" fill="#9AA3AF"/>' +
+        '<path d="M126 224l24-22 18 15 12-10 14 17" fill="none" stroke="#9AA3AF" stroke-width="3" stroke-linecap="round"/>' +
+        "</svg>"
+    );
+
+  function detectHttp2Or3() {
+    try {
+      const nav = performance.getEntriesByType?.("navigation")?.[0];
+      const proto = (nav && nav.nextHopProtocol) || "";
+      return /^(h2|h3)/i.test(proto);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function parseBatchThumbUrl(url) {
+    if (typeof url !== "string") return null;
+    const m = /^\/api\/thumb\/(\d+)\?size=(sm|md)$/.exec(url);
+    if (!m) return null;
+    const id = Number(m[1]);
+    if (!Number.isSafeInteger(id) || id <= 0) return null;
+    const size = m[2];
+    return { id, size, key: `${size}:${id}` };
+  }
+
+  class ThumbDiskCache {
+    constructor(dbName = "folio_thumbs_v1", maxEntries = 4000, dropCount = 600) {
+      this.dbName = dbName;
+      this.storeName = "thumbs";
+      this.maxEntries = maxEntries;
+      this.dropCount = dropCount;
+      this._dbPromise = null;
+      this._pendingPuts = new Map();
+      this._flushTimer = null;
+      this._writeCount = 0;
+      this._pruning = false;
+      this._disabled = typeof indexedDB === "undefined";
+    }
+
+    _open() {
+      if (this._disabled) return Promise.resolve(null);
+      if (this._dbPromise) return this._dbPromise;
+      this._dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(this.dbName, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(this.storeName)) {
+              const store = db.createObjectStore(this.storeName, { keyPath: "k" });
+              store.createIndex("ts", "ts", { unique: false });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => {
+            this._disabled = true;
+            resolve(null);
+          };
+          req.onblocked = () => resolve(null);
+        } catch (_) {
+          this._disabled = true;
+          resolve(null);
+        }
+      });
+      return this._dbPromise;
+    }
+
+    async getMany(entries) {
+      const out = new Map();
+      if (!entries || !entries.length || this._disabled) return out;
+      const db = await this._open();
+      if (!db) return out;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, "readonly");
+          const store = tx.objectStore(this.storeName);
+          let remaining = entries.length;
+          for (const ent of entries) {
+            const req = store.get(ent.k);
+            req.onsuccess = () => {
+              const rec = req.result;
+              if (rec && rec.blob && (!ent.sig || !rec.sig || rec.sig === ent.sig)) {
+                out.set(ent.k, rec.blob);
+              }
+              remaining -= 1;
+              if (remaining === 0) resolve(out);
+            };
+            req.onerror = () => {
+              remaining -= 1;
+              if (remaining === 0) resolve(out);
+            };
+          }
+          tx.onerror = () => resolve(out);
+          tx.onabort = () => resolve(out);
+        } catch (_) {
+          resolve(out);
+        }
+      });
+    }
+
+    queuePut(k, blob, sig = "") {
+      if (this._disabled || !k || !blob) return;
+      this._pendingPuts.set(k, { k, sig: sig || "", blob, ts: Date.now() });
+      if (!this._flushTimer) {
+        this._flushTimer = setTimeout(() => {
+          this._flushTimer = null;
+          this._flushPuts();
+        }, 160);
+      }
+    }
+
+    async _flushPuts() {
+      if (this._disabled || !this._pendingPuts.size) return;
+      const items = Array.from(this._pendingPuts.values());
+      this._pendingPuts.clear();
+      const db = await this._open();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, "readwrite");
+          const store = tx.objectStore(this.storeName);
+          for (const rec of items) {
+            store.put(rec);
+          }
+          tx.oncomplete = () => {
+            this._writeCount += items.length;
+            resolve();
+          };
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+      if (this._writeCount >= 200) {
+        this._writeCount = 0;
+        this._pruneIfNeeded();
+      }
+    }
+
+    async _pruneIfNeeded() {
+      if (this._disabled || this._pruning) return;
+      this._pruning = true;
+      try {
+        const db = await this._open();
+        if (!db) return;
+        const count = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(this.storeName, "readonly");
+            const req = tx.objectStore(this.storeName).count();
+            req.onsuccess = () => resolve(Number(req.result) || 0);
+            req.onerror = () => resolve(0);
+          } catch (_) {
+            resolve(0);
+          }
+        });
+        if (count <= this.maxEntries) return;
+        const toDrop = Math.max(this.dropCount, count - this.maxEntries);
+        await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(this.storeName, "readwrite");
+            const idx = tx.objectStore(this.storeName).index("ts");
+            let deleted = 0;
+            const req = idx.openCursor();
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor || deleted >= toDrop) {
+                resolve();
+                return;
+              }
+              cursor.delete();
+              deleted += 1;
+              cursor.continue();
+            };
+            req.onerror = () => resolve();
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => resolve();
+          } catch (_) {
+            resolve();
+          }
+        });
+      } finally {
+        this._pruning = false;
+      }
+    }
+
+    async deleteByMediaId(mediaId) {
+      const kSm = `sm:${mediaId}`;
+      const kMd = `md:${mediaId}`;
+      this._pendingPuts.delete(kSm);
+      this._pendingPuts.delete(kMd);
+      if (this._disabled) return;
+      const db = await this._open();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, "readwrite");
+          const store = tx.objectStore(this.storeName);
+          store.delete(kSm);
+          store.delete(kMd);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+
+    async clear() {
+      this._pendingPuts.clear();
+      if (this._flushTimer) {
+        clearTimeout(this._flushTimer);
+        this._flushTimer = null;
+      }
+      if (this._disabled) return;
+      const db = await this._open();
+      if (!db) return;
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(this.storeName, "readwrite");
+          tx.objectStore(this.storeName).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+  }
+
+  class ThumbBlobStore {
+    constructor(maxEntries = 1000) {
+      this.maxEntries = maxEntries;
+      this.map = new Map();
+    }
+
+    get(url) {
+      if (!url) return "";
+      const val = this.map.get(url);
+      if (!val) return "";
+      this.map.delete(url);
+      this.map.set(url, val);
+      return val;
+    }
+
+    set(url, blob) {
+      if (!url || !blob) return "";
+      const existing = this.map.get(url);
+      if (existing) {
+        this.map.delete(url);
+        this.map.set(url, existing);
+        return existing;
+      }
+      const objUrl = URL.createObjectURL(blob);
+      this.map.set(url, objUrl);
+      while (this.map.size > this.maxEntries) {
+        const oldestKey = this.map.keys().next().value;
+        const oldestUrl = this.map.get(oldestKey);
+        this.map.delete(oldestKey);
+        if (oldestUrl && oldestUrl.startsWith("blob:")) {
+          setTimeout(() => {
+            try {
+              URL.revokeObjectURL(oldestUrl);
+            } catch (_) {}
+          }, 5000);
+        }
+      }
+      return objUrl;
+    }
+
+    deleteByMediaId(mediaId) {
+      for (const size of ["sm", "md"]) {
+        const url = `/api/thumb/${mediaId}?size=${size}`;
+        const objUrl = this.map.get(url);
+        if (objUrl) {
+          this.map.delete(url);
+          if (objUrl.startsWith("blob:")) {
+            try {
+              URL.revokeObjectURL(objUrl);
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    clear() {
+      for (const objUrl of this.map.values()) {
+        if (objUrl && objUrl.startsWith("blob:")) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch (_) {}
+        }
+      }
+      this.map.clear();
+    }
+  }
+
+  class ThumbStreamParser {
+    constructor(onFrame) {
+      this.onFrame = onFrame;
+      this.headerChecked = false;
+      this.buf = new Uint8Array(0);
+    }
+
+    push(chunk) {
+      if (!chunk || !chunk.length) return;
+      if (this.buf.length === 0) {
+        this.buf = chunk;
+      } else {
+        const next = new Uint8Array(this.buf.length + chunk.length);
+        next.set(this.buf, 0);
+        next.set(chunk, this.buf.length);
+        this.buf = next;
+      }
+      let pos = 0;
+      if (!this.headerChecked) {
+        if (this.buf.length - pos < 8) {
+          if (pos > 0) this.buf = this.buf.slice(pos);
+          return;
+        }
+        if (
+          this.buf[pos] !== 0x46 ||
+          this.buf[pos + 1] !== 0x54 ||
+          this.buf[pos + 2] !== 0x48 ||
+          this.buf[pos + 3] !== 0x42 ||
+          this.buf[pos + 4] !== 1
+        ) {
+          throw new Error("Invalid batch thumbnail header");
+        }
+        pos += 8;
+        this.headerChecked = true;
+      }
+      const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+      while (this.buf.length - pos >= 12) {
+        const mediaId = view.getUint32(pos, false);
+        const status = view.getUint8(pos + 4);
+        const cacheHit = view.getUint8(pos + 5);
+        const payloadLen = view.getUint32(pos + 8, false);
+        if (payloadLen > 8 * 1024 * 1024) {
+          throw new Error("Batch thumbnail frame too large");
+        }
+        if (this.buf.length - pos < 12 + payloadLen) {
+          break;
+        }
+        const payload = this.buf.slice(pos + 12, pos + 12 + payloadLen);
+        pos += 12 + payloadLen;
+        this.onFrame({ mediaId, status, cacheHit, payload });
+      }
+      this.buf = pos < this.buf.length ? this.buf.slice(pos) : new Uint8Array(0);
+    }
+  }
+
+  const thumbDiskCache = new ThumbDiskCache();
+  const sharedThumbStore = new ThumbBlobStore(1000);
+
   class ThumbScheduler {
-    constructor(maxConcurrent = 4) {
+    constructor(
+      maxConcurrent = 4,
+      {
+        batchMode = true,
+        maxBatchStreams = 2,
+        batchSize = 28,
+        coalesceMs = 12,
+        pruneOffscreen = false,
+        store = sharedThumbStore,
+        diskCache = thumbDiskCache,
+      } = {}
+    ) {
       this.maxConcurrent = maxConcurrent;
+      this.batchMode = batchMode;
+      this.maxBatchStreams = maxBatchStreams;
+      this.batchSize = batchSize;
+      this.coalesceMs = coalesceMs;
+      this.pruneOffscreen = pruneOffscreen;
+      this.store = store;
+      this.diskCache = diskCache;
       this.active = 0;
+      this.activeBatches = 0;
       this.paused = false;
       this.queue = [];
       this.inflight = new Set();
-      this.loadedBlobs = new Map();
-      this.objectUrls = new Set();
       this.io = null;
+      this._flushTimer = null;
       this._ensureObserver();
     }
 
@@ -376,11 +768,24 @@
     }
 
     getLoadedUrl(url) {
-      return this.loadedBlobs.get(url) || "";
+      return this.store.get(url);
     }
 
-    observe(img, box, url) {
-      const mem = this.loadedBlobs.get(url);
+    invalidate(mediaId) {
+      if (!mediaId) return;
+      this.store.deleteByMediaId(mediaId);
+      this.diskCache.deleteByMediaId(mediaId);
+    }
+
+    _applyImgSrc(img, srcUrl) {
+      if (!img || !img.isConnected) return;
+      img.src = srcUrl;
+      img.classList.add("loaded");
+      if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+    }
+
+    observe(img, box, url, sig = "") {
+      const mem = this.store.get(url);
       if (mem) {
         img.classList.add("img-fade", "loaded");
         img.src = mem;
@@ -390,18 +795,43 @@
       if (box) box.classList.add("shimmer-box");
       img.classList.add("img-fade");
       img.dataset.src = url;
+      if (sig) img.dataset.thumbSig = String(sig);
+      else delete img.dataset.thumbSig;
       img._folioBox = box || null;
       this._ensureObserver();
       this.io.observe(img);
     }
 
     abortInFlight(requeue = true) {
+      if (this._flushTimer) {
+        clearTimeout(this._flushTimer);
+        this._flushTimer = null;
+      }
       for (const job of Array.from(this.inflight)) {
+        job.aborted = true;
+        job.requeue = requeue;
         try {
           job.controller.abort();
         } catch (_) {}
-        if (requeue && job.img && job.img.isConnected && !job.img.src) {
+        if (job.kind === "batch") {
+          if (requeue && job.targetsById && job.remainingIds) {
+            const toRequeue = [];
+            for (const mid of job.remainingIds) {
+              const list = job.targetsById.get(mid) || [];
+              for (const t of list) {
+                if (t.img && t.img.isConnected && !t.img.src) {
+                  t.img.dataset.src = t.url;
+                  if (t.sig) t.img.dataset.thumbSig = t.sig;
+                  t.img.dataset.queued = "1";
+                  toRequeue.push(t.img);
+                }
+              }
+            }
+            if (toRequeue.length) this.queue.unshift(...toRequeue);
+          }
+        } else if (requeue && job.img && job.img.isConnected && !job.img.src) {
           job.img.dataset.src = job.url;
+          if (job.sig) job.img.dataset.thumbSig = job.sig;
           job.img.dataset.queued = "1";
           this.queue.unshift(job.img);
         }
@@ -414,15 +844,6 @@
       if (this.io) {
         this.io.disconnect();
         this.io = null;
-      }
-      if (this.objectUrls.size > 600) {
-        for (const u of this.objectUrls) {
-          try {
-            URL.revokeObjectURL(u);
-          } catch (_) {}
-        }
-        this.objectUrls.clear();
-        this.loadedBlobs.clear();
       }
       this._ensureObserver();
     }
@@ -443,78 +864,328 @@
       for (const oldImg of this.queue) {
         if (!prioSet.has(oldImg) && oldImg && oldImg.isConnected && oldImg.dataset.src) {
           oldImg.dataset.queued = "";
+          delete oldImg.dataset.prio;
           if (this.io) this.io.observe(oldImg);
         }
       }
       this.queue.length = 0;
       for (const img of imgs) {
         if (!img || !img.isConnected || !img.dataset.src) continue;
-        const mem = this.loadedBlobs.get(img.dataset.src);
+        const mem = this.store.get(img.dataset.src);
         if (mem) {
-          img.src = mem;
-          img.classList.add("loaded");
-          if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+          this._applyImgSrc(img, mem);
           delete img.dataset.src;
+          delete img.dataset.prio;
           continue;
         }
         if (this.io) this.io.unobserve(img);
         img.dataset.queued = "1";
+        img.dataset.prio = "1";
         this.queue.push(img);
       }
       this.paused = false;
-      this.pump();
+      this.pump(true);
     }
 
-    pump() {
-      if (this.paused) return;
-      while (this.active < this.maxConcurrent && this.queue.length > 0) {
-        const img = this.queue.shift();
+    _drainMemoryHits() {
+      if (!this.queue.length) return;
+      const kept = [];
+      for (const img of this.queue) {
         if (!img || !img.isConnected || !img.dataset.src) continue;
-        const url = img.dataset.src;
-        delete img.dataset.src;
-
-        const mem = this.loadedBlobs.get(url);
+        const mem = this.store.get(img.dataset.src);
         if (mem) {
-          img.src = mem;
-          img.classList.add("loaded");
-          if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+          this._applyImgSrc(img, mem);
+          delete img.dataset.src;
+          delete img.dataset.prio;
           continue;
         }
+        kept.push(img);
+      }
+      this.queue = kept;
+    }
 
-        const controller = new AbortController();
-        const job = { controller, img, url };
-        this.inflight.add(job);
-        this.active += 1;
+    _scheduleFlush(delayMs) {
+      if (delayMs === 0) {
+        if (this._flushTimer) {
+          clearTimeout(this._flushTimer);
+          this._flushTimer = null;
+        }
+        this._flush();
+        return;
+      }
+      if (this._flushTimer) return;
+      this._flushTimer = setTimeout(() => {
+        this._flushTimer = null;
+        this._flush();
+      }, delayMs);
+    }
 
-        fetch(url, { signal: controller.signal })
-          .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
-          .then((blob) => {
-            const objUrl = URL.createObjectURL(blob);
-            this.objectUrls.add(objUrl);
-            this.loadedBlobs.set(url, objUrl);
-            if (img.isConnected) {
-              img.src = objUrl;
-              img.classList.add("loaded");
-              if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+    pump(immediate = false) {
+      if (this.paused) return;
+      this._drainMemoryHits();
+      if (!this.queue.length) return;
+
+      if (!this.batchMode) {
+        while (this.active < this.maxConcurrent && this.queue.length > 0) {
+          const img = this.queue.shift();
+          if (!img || !img.isConnected || !img.dataset.src) continue;
+          const url = img.dataset.src;
+          const sig = img.dataset.thumbSig || "";
+          delete img.dataset.src;
+          delete img.dataset.prio;
+          const mem = this.store.get(url);
+          if (mem) {
+            this._applyImgSrc(img, mem);
+            continue;
+          }
+          this._startSingleFetch(img, url, sig);
+        }
+        return;
+      }
+
+      if (this.activeBatches >= this.maxBatchStreams) return;
+      const hasPrio = immediate || this.queue.some((img) => img && img.dataset.prio === "1");
+      const delay = hasPrio || this.queue.length >= this.batchSize ? 0 : this.coalesceMs;
+      this._scheduleFlush(delay);
+    }
+
+    _startSingleFetch(img, url, sig = "") {
+      if (!img || !img.isConnected || !url) return;
+      const mem = this.store.get(url);
+      if (mem) {
+        this._applyImgSrc(img, mem);
+        return;
+      }
+      const controller = new AbortController();
+      const job = { kind: "single", controller, img, url, sig, aborted: false, requeue: true };
+      this.inflight.add(job);
+      this.active += 1;
+
+      fetch(url, { signal: controller.signal })
+        .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((blob) => {
+          const objUrl = this.store.set(url, blob);
+          this._applyImgSrc(img, objUrl);
+          const parsed = parseBatchThumbUrl(url);
+          if (parsed && blob.type !== "image/svg+xml") {
+            this.diskCache.queuePut(parsed.key, blob, sig);
+          }
+        })
+        .catch((err) => {
+          if (err && err.name === "AbortError") return;
+          if (img.isConnected) {
+            img.classList.add("loaded");
+            if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+          }
+        })
+        .finally(() => {
+          this.inflight.delete(job);
+          this.active = Math.max(0, this.active - 1);
+          if (!this.paused) this.pump();
+        });
+    }
+
+    _pruneQueueToViewport() {
+      const vh = window.innerHeight || 800;
+      const margin = 320;
+      const centerY = vh / 2;
+      const prioItems = [];
+      const inView = [];
+      const offscreen = [];
+      for (const img of this.queue) {
+        if (!img || !img.isConnected || !img.dataset.src) continue;
+        if (img.dataset.prio === "1") {
+          prioItems.push(img);
+          continue;
+        }
+        const rect = img.getBoundingClientRect();
+        if (rect.bottom >= -margin && rect.top <= vh + margin) {
+          inView.push({ img, dist: Math.abs((rect.top + rect.bottom) / 2 - centerY) });
+        } else {
+          offscreen.push(img);
+        }
+      }
+      if (!inView.length && !prioItems.length) return;
+      inView.sort((a, b) => a.dist - b.dist);
+      for (const img of offscreen) {
+        img.dataset.queued = "";
+        if (this.io) this.io.observe(img);
+      }
+      this.queue = [...prioItems, ...inView.map((x) => x.img)];
+    }
+
+    _flush() {
+      if (this.paused || !this.queue.length) return;
+      this._drainMemoryHits();
+      if (!this.queue.length) return;
+
+      if (this.pruneOffscreen && this.queue.length > this.batchSize) {
+        this._pruneQueueToViewport();
+      }
+
+      while (this.activeBatches < this.maxBatchStreams && this.queue.length > 0) {
+        let targetTier = null;
+        const batchTargets = [];
+        const singles = [];
+        const leftover = [];
+
+        for (const img of this.queue) {
+          if (!img || !img.isConnected || !img.dataset.src) continue;
+          const url = img.dataset.src;
+          const sig = img.dataset.thumbSig || "";
+          const parsed = parseBatchThumbUrl(url);
+          if (!parsed) {
+            if (this.active + singles.length < this.maxConcurrent) {
+              delete img.dataset.src;
+              delete img.dataset.prio;
+              singles.push({ img, url, sig });
+            } else {
+              leftover.push(img);
             }
-          })
-          .catch((err) => {
-            if (err && err.name === "AbortError") return;
-            if (img.isConnected) {
-              img.classList.add("loaded");
-              if (img._folioBox) img._folioBox.classList.remove("shimmer-box");
+            continue;
+          }
+          if (targetTier === null) targetTier = parsed.size;
+          if (parsed.size === targetTier && batchTargets.length < this.batchSize) {
+            delete img.dataset.src;
+            delete img.dataset.prio;
+            batchTargets.push({ img, url, sig, parsed });
+          } else {
+            leftover.push(img);
+          }
+        }
+        this.queue = leftover;
+
+        for (const s of singles) {
+          this._startSingleFetch(s.img, s.url, s.sig);
+        }
+
+        if (!batchTargets.length) break;
+        this._startBatch(batchTargets, targetTier || "sm");
+      }
+    }
+
+    async _startBatch(batchTargets, sizeTier) {
+      const controller = new AbortController();
+      const targetsById = new Map();
+      const idEntries = [];
+      for (const t of batchTargets) {
+        let list = targetsById.get(t.parsed.id);
+        if (!list) {
+          list = [];
+          targetsById.set(t.parsed.id, list);
+          idEntries.push({ id: t.parsed.id, k: t.parsed.key, url: t.url, sig: t.sig });
+        }
+        list.push(t);
+      }
+
+      const remainingIds = new Set(targetsById.keys());
+      const job = {
+        kind: "batch",
+        controller,
+        targetsById,
+        remainingIds,
+        aborted: false,
+        requeue: true,
+      };
+      this.inflight.add(job);
+      this.activeBatches += 1;
+
+      const fallbackUndelivered = () => {
+        for (const mid of Array.from(remainingIds)) {
+          remainingIds.delete(mid);
+          const list = targetsById.get(mid) || [];
+          for (const t of list) {
+            if (t.img && t.img.isConnected && !t.img.src) {
+              this._startSingleFetch(t.img, t.url, t.sig);
             }
-          })
-          .finally(() => {
-            this.inflight.delete(job);
-            this.active = Math.max(0, this.active - 1);
-            if (!this.paused) this.pump();
-          });
+          }
+        }
+      };
+
+      const deliverBlob = (mid, blob, status = 0) => {
+        remainingIds.delete(mid);
+        const list = targetsById.get(mid) || [];
+        const sig = list[0]?.sig || "";
+        const url = list[0]?.url || `/api/thumb/${mid}?size=${sizeTier}`;
+        let objUrl = BROKEN_THUMB_SVG_URI;
+        if (status !== 2 && blob && blob.size > 0) {
+          objUrl = this.store.set(url, blob);
+          this.diskCache.queuePut(`${sizeTier}:${mid}`, blob, sig);
+        }
+        for (const t of list) {
+          this._applyImgSrc(t.img, objUrl);
+        }
+      };
+
+      try {
+        const idbHits = await this.diskCache.getMany(idEntries);
+        if (job.aborted || this.paused) return;
+
+        const missIds = [];
+        for (const ent of idEntries) {
+          const hitBlob = idbHits.get(ent.k);
+          if (hitBlob) {
+            deliverBlob(ent.id, hitBlob, 0);
+          } else {
+            missIds.push(ent.id);
+          }
+        }
+
+        if (!missIds.length) return;
+
+        const res = await fetch("/api/thumbs/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: missIds, size: sizeTier }),
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          if (!job.aborted && !this.paused) fallbackUndelivered();
+          return;
+        }
+
+        const parser = new ThumbStreamParser(({ mediaId, status, payload }) => {
+          const mime = status === 1 ? "image/jpeg" : "image/webp";
+          const blob = status === 2 ? null : new Blob([payload], { type: mime });
+          deliverBlob(mediaId, blob, status);
+        });
+
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.length) parser.push(value);
+        }
+
+        if (remainingIds.size > 0 && !job.aborted && !this.paused) {
+          fallbackUndelivered();
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (!job.aborted && !this.paused) fallbackUndelivered();
+      } finally {
+        this.inflight.delete(job);
+        this.activeBatches = Math.max(0, this.activeBatches - 1);
+        if (!this.paused) this.pump();
       }
     }
   }
 
-  const thumbLoader = new ThumbScheduler(4);
+  const isH2OrH3 = detectHttp2Or3();
+  const thumbLoader = new ThumbScheduler(isH2OrH3 ? 12 : 4, {
+    batchMode: true,
+    maxBatchStreams: isH2OrH3 ? 3 : 2,
+    batchSize: 20,
+    coalesceMs: 12,
+    pruneOffscreen: true,
+  });
+  const uiThumbLoader = new ThumbScheduler(isH2OrH3 ? 8 : 4, {
+    batchMode: true,
+    maxBatchStreams: 2,
+    batchSize: 24,
+    coalesceMs: 10,
+    pruneOffscreen: false,
+  });
 
   // --- Utilities ---
   function toast(msg, ms = 2600) {
@@ -523,6 +1194,40 @@
     el.textContent = msg;
     $("#toast-stack").appendChild(el);
     setTimeout(() => el.remove(), ms);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isTimeBuffered(vidEl, targetSec) {
+    try {
+      const ranges = vidEl && vidEl.buffered;
+      if (!ranges || !ranges.length) return false;
+      for (let i = 0; i < ranges.length; i += 1) {
+        if (targetSec >= ranges.start(i) && targetSec <= ranges.end(i)) return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   function fmtBytes(n) {
@@ -722,6 +1427,7 @@
       coverStyle: pickEnum(state.coverStyle, UI_COVER_STYLES, "single"),
       gridSize: clampGridSize(state.gridSize),
       recentSub: pickEnum(state.recentSub, UI_RECENT_SUBS, "dirs"),
+      albumViewMode: pickEnum(state.albumViewMode, UI_ALBUM_VIEW_MODES, "photos"),
       curAlbumId: state.curAlbumId ? Number(state.curAlbumId) : null,
       curPersonId: state.curPersonId ? Number(state.curPersonId) : null,
       mapLocation: state.mapLocation || null,
@@ -857,6 +1563,12 @@
     }
     state.sort = ui.sort;
     state.order = ui.order;
+    state.albumViewMode = pickEnum(
+      ui.albumViewMode || localStorage.getItem("folio_album_view_mode"),
+      UI_ALBUM_VIEW_MODES,
+      state.albumViewMode || "photos"
+    );
+    try { localStorage.setItem("folio_album_view_mode", state.albumViewMode); } catch (_) {}
     state.mediaKind = ui.mediaKind;
     state.coverStyle = ui.coverStyle;
     state.gridSize = ui.gridSize;
@@ -1224,14 +1936,133 @@
     };
   }
 
-  const pickerState = { path: "", showWritable: false, mode: "fs", filter: "", items: [], onConfirm: null };
-  async function openFolderPicker({ title, startPath = "", showWritable = false, mode = "fs", onConfirm }) {
+  const pickerState = {
+    path: "",
+    showWritable: false,
+    mode: "fs",
+    continuous: false,
+    filter: "",
+    items: [],
+    busyPaths: new Set(),
+    sessionAdded: 0,
+    sessionRemoved: 0,
+    onConfirm: null,
+    getLinkState: null,
+    onToggleDir: null,
+    getStatusText: null,
+  };
+
+  function renderPickerBreadcrumbs(curPath) {
+    const el = $("#picker-cur");
+    if (!el) return;
+    if (pickerState.mode !== "gallery") {
+      el.textContent = curPath || "存储挂载根目录";
+      return;
+    }
+    el.innerHTML = "";
+    const addCrumb = (label, targetPath, isLast) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "picker-crumb-btn" + (isLast ? " is-cur" : "");
+      btn.textContent = label;
+      btn.disabled = isLast;
+      btn.addEventListener("click", () => loadPickerDir(targetPath));
+      el.appendChild(btn);
+    };
+    const norm = (curPath || "").replace(/\/+$/, "");
+    if (!norm) {
+      addCrumb("全部图库", "", true);
+      return;
+    }
+    addCrumb("全部图库", "", false);
+    const parts = norm.split("/").filter(Boolean);
+    let acc = "";
+    parts.forEach((part, idx) => {
+      acc += "/" + part;
+      const sep = document.createElement("span");
+      sep.className = "picker-crumb-sep";
+      sep.textContent = "/";
+      el.appendChild(sep);
+      addCrumb(part, acc, idx === parts.length - 1);
+    });
+  }
+
+  function updatePickerContinuousUI() {
+    const confirmBtn = $("#picker-confirm");
+    const closeBtn = $("#picker-close-btn");
+    const statusEl = $("#picker-status");
+    if (!pickerState.continuous || pickerState.mode !== "gallery") {
+      if (closeBtn) closeBtn.textContent = "取消";
+      if (statusEl) {
+        statusEl.textContent = "";
+        statusEl.classList.add("hidden");
+      }
+      if (confirmBtn) {
+        confirmBtn.className = "btn btn-primary";
+        confirmBtn.textContent = pickerState.mode === "gallery" ? "导入当前打开目录" : "确定选择当前目录";
+        confirmBtn.disabled = !pickerState.path;
+      }
+      return;
+    }
+
+    if (closeBtn) closeBtn.textContent = "完成";
+    if (statusEl) {
+      statusEl.classList.remove("hidden");
+      const baseText = pickerState.getStatusText ? pickerState.getStatusText() : "";
+      const deltaParts = [];
+      if (pickerState.sessionAdded > 0) deltaParts.push(`+${pickerState.sessionAdded} 项`);
+      if (pickerState.sessionRemoved > 0) deltaParts.push(`-${pickerState.sessionRemoved} 项`);
+      statusEl.textContent = deltaParts.length ? `${baseText} · 本次 ${deltaParts.join(" / ")}` : baseText;
+    }
+
+    if (!confirmBtn) return;
+    if (!pickerState.path) {
+      confirmBtn.className = "btn btn-primary";
+      confirmBtn.textContent = "导入当前打开目录";
+      confirmBtn.disabled = true;
+      return;
+    }
+    const busy = pickerState.busyPaths.has(pickerState.path);
+    const linkInfo = pickerState.getLinkState ? pickerState.getLinkState(pickerState.path) : { state: "none" };
+    if (linkInfo.state === "linked") {
+      confirmBtn.className = "btn btn-danger-soft";
+      confirmBtn.textContent = busy ? "处理中…" : "取消关联当前目录";
+      confirmBtn.disabled = busy;
+    } else if (linkInfo.state === "covered") {
+      confirmBtn.className = "btn";
+      confirmBtn.textContent = "上级目录已包含";
+      confirmBtn.disabled = true;
+    } else {
+      confirmBtn.className = "btn btn-primary";
+      confirmBtn.textContent = busy ? "导入中…" : "+ 导入当前打开目录";
+      confirmBtn.disabled = busy;
+    }
+  }
+
+  async function openFolderPicker({
+    title,
+    startPath = "",
+    showWritable = false,
+    mode = "fs",
+    continuous = false,
+    onConfirm = null,
+    getLinkState = null,
+    onToggleDir = null,
+    getStatusText = null,
+  }) {
     pickerState.path = startPath;
     pickerState.showWritable = showWritable;
     pickerState.mode = mode;
+    pickerState.continuous = Boolean(continuous && mode === "gallery");
     pickerState.filter = "";
     pickerState.items = [];
+    pickerState.busyPaths = new Set();
+    pickerState.sessionAdded = 0;
+    pickerState.sessionRemoved = 0;
     pickerState.onConfirm = onConfirm;
+    pickerState.getLinkState = getLinkState;
+    pickerState.onToggleDir = onToggleDir;
+    pickerState.getStatusText = getStatusText;
     $("#picker-title").textContent = title;
     $("#picker-dialog")?.classList.toggle("modal-gallery-picker", mode === "gallery");
     const pf = $("#picker-filter");
@@ -1239,9 +2070,9 @@
       pf.classList.toggle("hidden", mode !== "gallery");
       pf.value = "";
     }
-    $("#picker-confirm").textContent = mode === "gallery" ? "导入当前打开目录" : "确定选择当前目录";
     $("#picker-writable-wrap").classList.toggle("hidden", !showWritable);
     $("#picker-writable").checked = true;
+    updatePickerContinuousUI();
     $("#modal-picker").classList.remove("hidden");
     await loadPickerDir(startPath);
   }
@@ -1259,23 +2090,29 @@
     if (!items.length) {
       const msg = kw
         ? "没有匹配的目录"
-        : (pickerState.path ? "此目录不含子目录，可直接点右下角「导入当前打开目录」" : "暂无已索引图库目录");
+        : (pickerState.path ? "此目录不含子目录，可直接点右下角导入当前目录" : "暂无已索引图库目录");
       list.innerHTML = `<div class="album-pick-empty" style="grid-column:1/-1">${msg}</div>`;
       return;
     }
 
     const frag = document.createDocumentFragment();
     for (const d of items) {
+      const linkInfo = (pickerState.continuous && pickerState.getLinkState)
+        ? pickerState.getLinkState(d.path)
+        : { state: "none" };
+      const isLinked = linkInfo.state === "linked";
+      const isCovered = linkInfo.state === "covered";
+      const isBusy = pickerState.busyPaths.has(d.path);
+
       const card = document.createElement("div");
-      card.className = "picker-gal-card";
+      card.className = "picker-gal-card" + (isLinked ? " is-picked" : "") + (isCovered ? " is-covered" : "");
       const covers = d.covers || [];
       if (covers.length && covers[0].thumb_sm) {
         const img = document.createElement("img");
         img.className = "picker-gal-thumb";
-        img.loading = "lazy";
         img.decoding = "async";
         img.alt = d.name;
-        img.src = thumbLoader.getLoadedUrl(covers[0].thumb_sm) || covers[0].thumb_sm;
+        uiThumbLoader.observe(img, null, covers[0].thumb_sm);
         card.appendChild(img);
       } else {
         const empty = document.createElement("div");
@@ -1304,15 +2141,42 @@
 
       const impBtn = document.createElement("button");
       impBtn.type = "button";
-      impBtn.className = "btn btn-xs btn-primary picker-gal-import";
-      impBtn.textContent = "导入";
-      impBtn.title = `将「${d.name}」全部内容虚拟导入当前相册`;
-      impBtn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        const fn = pickerState.onConfirm;
-        closeModal("modal-picker");
-        if (fn) await fn(d.path);
-      });
+      if (pickerState.continuous) {
+        impBtn.disabled = isBusy || isCovered;
+        if (isLinked) {
+          impBtn.className = "btn btn-xs picker-gal-import picker-gal-toggle is-checked";
+          impBtn.innerHTML = isBusy
+            ? `<span>…</span>`
+            : `${icon("check", 12)}<span class="lbl-checked">已选</span><span class="lbl-uncheck">取消</span>`;
+          impBtn.title = `点击取消关联「${d.name}」`;
+          impBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            if (pickerState.onToggleDir) await pickerState.onToggleDir(d, false);
+          });
+        } else if (isCovered) {
+          impBtn.className = "btn btn-xs picker-gal-import picker-gal-toggle is-covered";
+          impBtn.textContent = "上级已含";
+          impBtn.title = `已被上级目录「${linkInfo.ancestor || ""}」递归包含`;
+        } else {
+          impBtn.className = "btn btn-xs btn-primary picker-gal-import picker-gal-toggle";
+          impBtn.textContent = isBusy ? "…" : "+ 添加";
+          impBtn.title = `将「${d.name}」连续加入当前相册`;
+          impBtn.addEventListener("click", async (ev) => {
+            ev.stopPropagation();
+            if (pickerState.onToggleDir) await pickerState.onToggleDir(d, true);
+          });
+        }
+      } else {
+        impBtn.className = "btn btn-xs btn-primary picker-gal-import";
+        impBtn.textContent = "导入";
+        impBtn.title = `将「${d.name}」全部内容虚拟导入当前相册`;
+        impBtn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const fn = pickerState.onConfirm;
+          closeModal("modal-picker");
+          if (fn) await fn(d.path);
+        });
+      }
       card.appendChild(impBtn);
 
       card.addEventListener("click", () => loadPickerDir(d.path));
@@ -1322,25 +2186,26 @@
   }
 
   async function loadPickerDir(p) {
+    uiThumbLoader.reset();
     if (pickerState.mode === "gallery") {
       const data = await apiGet(`/api/browse?path=${encodeURIComponent(p || "")}&sort=name&order=asc&page=1&page_size=1`);
       const dir = data.directory || {};
       pickerState.path = dir.path || "";
       pickerState.items = data.subdirs || [];
-      $("#picker-cur").textContent = pickerState.path || "全部图库（点击文件夹进入，或点右侧「导入」）";
+      renderPickerBreadcrumbs(pickerState.path);
       $("#picker-up").disabled = !pickerState.path;
       $("#picker-up").onclick = () => loadPickerDir(dir.parent_path || "");
-      $("#picker-confirm").disabled = !pickerState.path;
+      updatePickerContinuousUI();
       renderGalleryPickerList();
       return;
     }
 
     const data = await apiGet(`/api/fs/dirs?path=${encodeURIComponent(p || "")}`);
     pickerState.path = data.path || "";
-    $("#picker-cur").textContent = data.path || "存储挂载根目录";
+    renderPickerBreadcrumbs(pickerState.path);
     $("#picker-up").disabled = !data.path;
     $("#picker-up").onclick = () => loadPickerDir(data.parent || "");
-    $("#picker-confirm").disabled = !data.path;
+    updatePickerContinuousUI();
     const list = $("#picker-list");
     list.classList.remove("picker-gallery-grid");
     list.innerHTML = "";
@@ -1369,19 +2234,26 @@
     }
   }
 
-  let albumPickSource = { mediaIds: [], dirPath: "" };
+  let albumPickSource = { mediaIds: [], dirPaths: [] };
   async function openAlbumPicker(target) {
     if (Array.isArray(target)) {
-      albumPickSource = { mediaIds: target, dirPath: "" };
+      albumPickSource = { mediaIds: target, dirPaths: [] };
     } else if (target && typeof target === "object") {
+      const dirs = [];
+      if (target.dirPath) dirs.push(target.dirPath);
+      if (Array.isArray(target.dirPaths)) {
+        for (const dp of target.dirPaths) {
+          if (dp && !dirs.includes(dp)) dirs.push(dp);
+        }
+      }
       albumPickSource = {
         mediaIds: Array.isArray(target.mediaIds) ? target.mediaIds : [],
-        dirPath: target.dirPath || "",
+        dirPaths: dirs,
       };
     } else {
       return;
     }
-    if (!albumPickSource.mediaIds.length && !albumPickSource.dirPath) return;
+    if (!albumPickSource.mediaIds.length && !albumPickSource.dirPaths.length) return;
     $("#modal-album-pick").classList.remove("hidden");
     await refreshAlbumPickList();
   }
@@ -1402,10 +2274,9 @@
       if (alb.cover && alb.cover.thumb_sm) {
         const img = document.createElement("img");
         img.className = "album-pick-thumb";
-        img.loading = "lazy";
         img.decoding = "async";
         img.alt = alb.name;
-        img.src = thumbLoader.getLoadedUrl(alb.cover.thumb_sm) || alb.cover.thumb_sm;
+        uiThumbLoader.observe(img, null, alb.cover.thumb_sm);
         row.appendChild(img);
       } else {
         const empty = document.createElement("div");
@@ -1431,17 +2302,21 @@
       row.append(body, act);
       row.addEventListener("click", async () => {
         try {
-          const payload = albumPickSource.dirPath
-            ? { dir_path: albumPickSource.dirPath, recursive: true }
-            : { media_ids: albumPickSource.mediaIds };
+          const payload = { recursive: true };
+          if (albumPickSource.mediaIds.length) payload.media_ids = albumPickSource.mediaIds;
+          if (albumPickSource.dirPaths.length) payload.dir_paths = albumPickSource.dirPaths;
+          const dirCnt = albumPickSource.dirPaths.length;
           const r = await apiJson(`/api/albums/${alb.id}/media`, "POST", payload);
+          if (state.curAlbumId === alb.id) invalidateAlbumCache();
           closeModal("modal-album-pick");
+          if (state.selectMode) setSelectMode(false);
+          const prefix = dirCnt > 0 ? `已将 ${dirCnt} 个文件夹` : "已";
           toast(
             r.added > 0
-              ? `已加入相册「${alb.name}」（新增 ${r.added} 项，不占额外空间）`
+              ? `${prefix}加入相册「${alb.name}」（新增 ${r.added} 项，不占额外空间）`
               : `所选内容已全部在相册「${alb.name}」中`
           );
-          if (state.view === "albums") loadAlbumsView(true);
+          if (state.view === "albums") loadAlbumsView(true, { forceRefresh: state.curAlbumId === alb.id });
         } catch (e) {
           toast(e.message);
         }
@@ -1753,6 +2628,8 @@
         loBtn.className = "btn btn-sm";
         loBtn.innerHTML = icon("log-out", 13) + "<span>退出登录</span>";
         loBtn.addEventListener("click", async () => {
+          sharedThumbStore.clear();
+          await thumbDiskCache.clear();
           await apiJson("/api/auth/logout", "POST", {});
           window.location.reload();
         });
@@ -2732,7 +3609,11 @@
   // --- Selection & Batch Operations ---
   function setSelectMode(on) {
     state.selectMode = !!on;
-    if (!on) state.selectedIds.clear();
+    if (!on) {
+      state.selectedIds.clear();
+      state.selectedDirs.clear();
+      state.lastSelectedDirIdx = -1;
+    }
     $("#btn-select-mode").classList.toggle("active-mode", state.selectMode);
     $("#btn-tl-select").classList.toggle("active-mode", state.selectMode);
     $("#btn-favs-select")?.classList.toggle("active-mode", state.selectMode);
@@ -2749,27 +3630,92 @@
     rerenderSelectionDecorations();
   }
 
+  function toggleSelectDir(dirPath, shiftKey = false, idx = -1) {
+    if (!dirPath) return;
+    const dirs = state.subdirs || [];
+    if (shiftKey && state.lastSelectedDirIdx >= 0 && idx >= 0 && idx < dirs.length) {
+      const lo = Math.min(state.lastSelectedDirIdx, idx);
+      const hi = Math.max(state.lastSelectedDirIdx, idx);
+      const wantAdd = !state.selectedDirs.has(dirPath);
+      for (let i = lo; i <= hi; i += 1) {
+        const dp = dirs[i] && dirs[i].path;
+        if (!dp) continue;
+        if (wantAdd) state.selectedDirs.add(dp);
+        else state.selectedDirs.delete(dp);
+      }
+      state.lastSelectedDirIdx = idx;
+    } else {
+      if (state.selectedDirs.has(dirPath)) state.selectedDirs.delete(dirPath);
+      else state.selectedDirs.add(dirPath);
+      if (idx >= 0) state.lastSelectedDirIdx = idx;
+    }
+    updateBatchBar();
+    rerenderSelectionDecorations();
+  }
+
   function updateBatchBar() {
     const bar = $("#batch-bar");
-    const cnt = state.selectedIds.size;
-    if (!state.selectMode && cnt === 0) {
+    const mediaCnt = state.selectedIds.size;
+    const dirCnt = state.selectedDirs.size;
+    const totalCnt = mediaCnt + dirCnt;
+    if (!state.selectMode && totalCnt === 0) {
       bar.classList.add("hidden");
       updateWindowScrollTopFab();
       return;
     }
     const inCustomAlbum = state.view === "albums" && !!state.curAlbumId;
     bar.classList.remove("hidden");
-    $("#batch-count").textContent = `已选 ${cnt} 项`;
-    $("#batch-add-album").disabled = cnt === 0;
+    let countText = `已选 ${mediaCnt} 项`;
+    if (dirCnt > 0 && mediaCnt > 0) countText = `已选 ${dirCnt} 个文件夹 · ${mediaCnt} 项`;
+    else if (dirCnt > 0) countText = `已选 ${dirCnt} 个文件夹`;
+    $("#batch-count").textContent = countText;
+
+    const allDirsSelected = state.subdirs.length > 0 && state.subdirs.every((d) => state.selectedDirs.has(d.path));
+    const allMediaSelected = state.media.length > 0 && state.media.every((m) => state.selectedIds.has(m.id));
+    const hasVisibleItems = state.subdirs.length > 0 || state.media.length > 0;
+    const everythingSelected =
+      hasVisibleItems &&
+      (state.subdirs.length === 0 || allDirsSelected) &&
+      (state.media.length === 0 || allMediaSelected);
+    if ($("#batch-select-all")) {
+      $("#batch-select-all").textContent = everythingSelected ? "取消全选" : "全选当前";
+    }
+
+    $("#batch-add-album").disabled = totalCnt === 0;
     $("#batch-remove-album")?.classList.toggle("hidden", !inCustomAlbum);
-    if ($("#batch-remove-album")) $("#batch-remove-album").disabled = cnt === 0;
-    $("#batch-move").disabled = cnt === 0;
-    $("#batch-copy").disabled = cnt === 0;
-    $("#batch-trash").disabled = cnt === 0;
+    if ($("#batch-remove-album")) $("#batch-remove-album").disabled = mediaCnt === 0;
+
+    const hideMediaOnly = dirCnt > 0 && mediaCnt === 0;
+    $("#batch-move").classList.toggle("hidden", hideMediaOnly);
+    $("#batch-copy").classList.toggle("hidden", hideMediaOnly);
+    $("#batch-trash").classList.toggle("hidden", hideMediaOnly);
+    $("#batch-move").disabled = mediaCnt === 0;
+    $("#batch-copy").disabled = mediaCnt === 0;
+    $("#batch-trash").disabled = mediaCnt === 0;
     updateWindowScrollTopFab();
   }
 
   function rerenderSelectionDecorations() {
+    $("#dir-grid")?.classList.toggle("is-select-mode", state.selectMode);
+    $$(".dir-card[data-dir-path]").forEach((card) => {
+      const dp = card.dataset.dirPath;
+      const sel = state.selectedDirs.has(dp);
+      card.classList.toggle("selected", sel);
+      const wrap = card.querySelector(".dir-cover-wrap");
+      if (!wrap) return;
+      let chk = wrap.querySelector(".select-check");
+      if (state.selectMode) {
+        if (!chk) {
+          chk = document.createElement("span");
+          chk.className = "select-check";
+          wrap.appendChild(chk);
+        }
+        chk.innerHTML = sel ? icon("check", 13) : "";
+      } else if (chk) {
+        chk.remove();
+      }
+    });
+
     $$(".media-card").forEach((card) => {
       const mid = Number(card.dataset.mediaId);
       const sel = state.selectedIds.has(mid);
@@ -2845,13 +3791,13 @@
     const isAiSearchRes = ["ai_search", "ai_similar"].includes(state.view);
     $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
 
-    // Directory tree & folder sticky breadcrumb bar appear ONLY in 'browse' view!
+    // Directory tree appears in 'browse', and Album tree appears in 'albums' directory mode
     $("#tree-rail").classList.toggle("hidden", !isBrowse);
-    $("#btn-toggle-tree").classList.toggle("hidden", !isBrowse);
+    syncAlbumTreeVisibility();
     $("#folder-nav-bar").classList.toggle("hidden", !isBrowse);
     if (!isBrowse) {
       $("#sibling-mini-group")?.classList.add("hidden");
-      $("#sibling-nav-footer")?.classList.add("hidden");
+      if (state.view !== "albums") $("#sibling-nav-footer")?.classList.add("hidden");
       $("#dir-more-menu")?.classList.add("hidden");
       $("#btn-dir-rename")?.classList.add("hidden");
       $("#btn-dir-fav")?.classList.add("hidden");
@@ -2865,6 +3811,7 @@
       state.albumSources = [];
       state.albumSourceFilter = null;
       $("#album-sources-bar")?.classList.add("hidden");
+      $("#album-sources-grid-bar")?.classList.add("hidden");
     }
 
     $("#dir-actions").classList.toggle("hidden", state.view !== "browse");
@@ -2917,6 +3864,8 @@
       state.curAlbum = null;
       state.albumSources = [];
       state.albumSourceFilter = null;
+      invalidateAlbumCache({ clearAlbum: true });
+      renderAlbumSourcesBar();
     }
     if (view !== "people") {
       state.curPersonId = null;
@@ -3173,7 +4122,7 @@
       state.hasMore = false;
       state.media = [];
       state.subdirs = [];
-      state.siblings = { prev: null, next: null, index: 0, total: 0 };
+      state.siblings = { prev: null, next: null, prev_cross_level: false, next_cross_level: false, index: 0, total: 0 };
     }
     const qs = new URLSearchParams({
       path: absPath,
@@ -3187,7 +4136,7 @@
     const data = await apiGet(`/api/browse?${qs.toString()}`);
     if (mySeq !== navSeq) return null;
     state.curDir = data.directory;
-    state.siblings = data.siblings || { prev: null, next: null, index: 0, total: 0 };
+    state.siblings = data.siblings || { prev: null, next: null, prev_cross_level: false, next_cross_level: false, index: 0, total: 0 };
     if (reset) {
       state.subdirs = data.subdirs || [];
       state.media = data.media || [];
@@ -3274,7 +4223,7 @@
         ? "仅增量扫描当前目录及子目录（秒级完成，无需排队）"
         : "快速增量扫描全部已接入图库（独立快车道，不排队）";
     }
-    $("#btn-select-mode").classList.toggle("hidden", state.totalMedia === 0);
+    $("#btn-select-mode").classList.toggle("hidden", state.totalMedia === 0 && state.subdirs.length === 0);
     $("#btn-open-reader").classList.toggle("hidden", state.totalMedia === 0);
   }
 
@@ -3301,7 +4250,7 @@
       img.alt = dirObj.name;
       const cached = thumbLoader.getLoadedUrl(covers[0].thumb_sm);
       if (cached) img.src = cached;
-      else img.dataset.cover = covers[0].thumb_sm;
+      else uiThumbLoader.observe(img, null, covers[0].thumb_sm);
       cardEl.appendChild(img);
     } else {
       const empty = document.createElement("div");
@@ -3324,7 +4273,7 @@
     cardEl.appendChild(body);
   }
 
-  function buildSiblingFooterCard(dirObj, direction) {
+  function buildSiblingFooterCard(dirObj, direction, isCrossLevel = false) {
     const isNext = direction === "next";
     const btn = document.createElement("button");
     btn.type = "button";
@@ -3350,15 +4299,25 @@
     body.className = "sibling-card-body";
     const kicker = document.createElement("div");
     kicker.className = "sibling-card-kicker";
+    const baseLabel = isNext ? "下一目录" : "上一目录";
+    const labelText = dirObj && isCrossLevel ? `${baseLabel} · 跨级` : baseLabel;
     kicker.innerHTML = isNext
-      ? `<span>下一目录</span>${icon("chevron-right", 13)}`
-      : `${icon("chevron-left", 13)}<span>上一目录</span>`;
+      ? `<span>${labelText}</span>${icon("chevron-right", 13)}`
+      : `${icon("chevron-left", 13)}<span>${labelText}</span>`;
     const title = document.createElement("div");
     title.className = "sibling-card-title";
     title.textContent = dirObj ? dirObj.name : (isNext ? "已到最后一个目录" : "已是第一个目录");
     const meta = document.createElement("div");
     meta.className = "sibling-card-meta mono";
-    meta.textContent = dirObj ? formatDirBrief(dirObj) : "暂无更多同级目录";
+    if (dirObj) {
+      const brief = formatDirBrief(dirObj);
+      const parentName = isCrossLevel && dirObj.parent_path
+        ? dirObj.parent_path.split("/").filter(Boolean).pop() || ""
+        : "";
+      meta.textContent = parentName && parentName !== dirObj.name ? `${parentName} · ${brief}` : brief;
+    } else {
+      meta.textContent = "暂无更多目录";
+    }
     body.append(kicker, title, meta);
     btn.appendChild(body);
 
@@ -3372,8 +4331,15 @@
     const group = $("#sibling-mini-group");
     const footer = $("#sibling-nav-footer");
     if (!group || !footer) return;
-    const sib = state.siblings || { prev: null, next: null, index: 0, total: 0 };
-    const show = state.view === "browse" && !!state.path && sib.total > 1;
+    const sib = state.siblings || {
+      prev: null,
+      next: null,
+      prev_cross_level: false,
+      next_cross_level: false,
+      index: 0,
+      total: 0,
+    };
+    const show = state.view === "browse" && !!state.path && Boolean(sib.prev || sib.next || sib.total > 1);
     group.classList.toggle("hidden", !show);
     footer.classList.toggle("hidden", !show);
 
@@ -3390,23 +4356,30 @@
 
     prevBtn.disabled = !sib.prev;
     nextBtn.disabled = !sib.next;
-    prevBtn.title = sib.prev ? `上一目录：${sib.prev.name}（快捷键 [）` : "已是同级第一个目录";
-    nextBtn.title = sib.next ? `下一目录：${sib.next.name}（快捷键 ]）` : "已到同级最后一个目录";
+    prevBtn.title = sib.prev ? `上一目录：${sib.prev.name}（快捷键 [）` : "已是第一个目录";
+    nextBtn.title = sib.next ? `下一目录：${sib.next.name}（快捷键 ]）` : "已到最后一个目录";
 
-    const posPrev = sib.prev && sib.total > 1 ? ` · 第 ${sib.index - 1}/${sib.total} 册` : "";
-    const posNext = sib.next && sib.total > 1 ? ` · 第 ${sib.index + 1}/${sib.total} 册` : "";
+    const posPrev = sib.prev
+      ? (sib.prev_cross_level ? " · 跨级" : (sib.total > 1 && sib.index > 1 ? ` · 第 ${sib.index - 1}/${sib.total} 册` : ""))
+      : "";
+    const posNext = sib.next
+      ? (sib.next_cross_level ? " · 跨级" : (sib.total > 1 && sib.index < sib.total ? ` · 第 ${sib.index + 1}/${sib.total} 册` : ""))
+      : "";
     hydrateSiblingHoverCard(prevHover, sib.prev, `上一目录${posPrev}`);
     hydrateSiblingHoverCard(nextHover, sib.next, `下一目录${posNext}`);
 
     footer.innerHTML = "";
-    footer.append(buildSiblingFooterCard(sib.prev, "prev"), buildSiblingFooterCard(sib.next, "next"));
+    footer.append(
+      buildSiblingFooterCard(sib.prev, "prev", !!sib.prev_cross_level),
+      buildSiblingFooterCard(sib.next, "next", !!sib.next_cross_level)
+    );
   }
 
   async function openSiblingDir(targetDir, { reopenReader = false } = {}) {
     if (!targetDir || !targetDir.path) return;
     $("#prev-hover-card")?.classList.add("hidden");
     $("#next-hover-card")?.classList.add("hidden");
-    await openFolder(targetDir.path, { restoreScroll: false, forceScrollY: 0 });
+    await openFolder(targetDir.path, { restoreScroll: false, forceScrollY: 0, flashTree: true });
     if (reopenReader) {
       if (state.media.length) openReader(0);
       else toast(`已切换至「${targetDir.name}」，该目录暂无可连看媒体`);
@@ -3415,7 +4388,9 @@
 
   function buildDirCard(d, idx = 0) {
     const card = document.createElement("article");
-    card.className = "dir-card";
+    card.className = "dir-card" + (state.selectedDirs.has(d.path) ? " selected" : "");
+    card.dataset.dirPath = d.path;
+    card.dataset.dirIdx = String(idx);
     card.style.animationDelay = `${Math.min(idx, 12) * 16}ms`;
 
     const coverWrap = document.createElement("div");
@@ -3451,6 +4426,13 @@
       vbadge.className = "dir-badge-video mono";
       vbadge.textContent = `${d.total_videos}V`;
       coverWrap.appendChild(vbadge);
+    }
+
+    if (state.selectMode) {
+      const chk = document.createElement("span");
+      chk.className = "select-check";
+      chk.innerHTML = state.selectedDirs.has(d.path) ? icon("check", 13) : "";
+      coverWrap.appendChild(chk);
     }
 
     const acts = document.createElement("div");
@@ -3534,7 +4516,18 @@
     meta.innerHTML = `<span>${d.total_images}P${d.total_videos ? ` · ${d.total_videos}V` : ""}</span><span>${d.direct_subdirs > 0 ? `${d.direct_subdirs} 册` : fmtBytes(d.total_bytes)}</span>`;
     body.append(title, meta);
     card.append(coverWrap, body);
-    card.addEventListener("click", () => openFolder(d.path, { expandTarget: false }));
+    card.addEventListener("click", (ev) => {
+      if (ev.ctrlKey || ev.metaKey) {
+        if (!state.selectMode) setSelectMode(true);
+        toggleSelectDir(d.path, false, idx);
+        return;
+      }
+      if (state.selectMode) {
+        toggleSelectDir(d.path, ev.shiftKey, idx);
+        return;
+      }
+      openFolder(d.path, { expandTarget: false });
+    });
     return card;
   }
 
@@ -3542,6 +4535,7 @@
     const sec = $("#dirs-section");
     const grid = $("#dir-grid");
     grid.innerHTML = "";
+    grid.classList.toggle("is-select-mode", state.selectMode);
     syncCoverStyleVisibility();
     if (!state.subdirs.length) {
       sec.classList.add("hidden");
@@ -3568,7 +4562,7 @@
     img.className = "media-thumb";
     img.decoding = "async";
     img.alt = m.name;
-    thumbLoader.observe(img, box, m.thumb_sm);
+    thumbLoader.observe(img, box, m.thumb_sm, `${Math.round(m.mtime || 0)}:${m.size || 0}`);
     box.appendChild(img);
 
     if (m.kind === "video") {
@@ -3802,89 +4796,472 @@
   }
 
   // --- View 5: Custom Albums (相册) ---
+  let albumLoadSeq = 0;
+
+  function _albumSourceKey(s) {
+    return `${s.kind || "derived"}:${s.source_id ?? ""}:${s.dir_path || ""}:${s.recursive ? 1 : 0}`;
+  }
+
+  function _parentOfPath(p) {
+    const clean = (p || "").replace(/\/+$/, "");
+    const idx = clean.lastIndexOf("/");
+    return idx > 0 ? clean.slice(0, idx) : "";
+  }
+
+  function _sourceDisplayName(s, allSources) {
+    const base = s.name || s.dir_path;
+    const dupCount = (allSources || []).filter((x) => (x.name || x.dir_path) === base).length;
+    if (dupCount > 1) {
+      const par = _parentOfPath(s.dir_path);
+      const parName = par ? par.split("/").pop() : "";
+      if (parName) return `${parName} / ${base}`;
+    }
+    return base;
+  }
+
   function _isAlbumSourceFilterActive(src) {
     const f = state.albumSourceFilter;
     if (!f || !src) return false;
     return f.dirPath === src.dir_path && Boolean(f.recursive) === Boolean(src.recursive);
   }
 
+  function _albumSourceFilterKey(filter = state.albumSourceFilter) {
+    if (!filter || !filter.dirPath) return "";
+    return `${filter.dirPath}:${filter.recursive ? 1 : 0}`;
+  }
+
+  function setAlbumViewMode(mode) {
+    const next = pickEnum(mode, UI_ALBUM_VIEW_MODES, "photos");
+    state.albumViewMode = next;
+    try { localStorage.setItem("folio_album_view_mode", next); } catch (_) {}
+    persistUiState();
+  }
+
+  function invalidateAlbumCache({ clearAlbum = false } = {}) {
+    if (clearAlbum) state.albumCache.albumId = null;
+    state.albumCache.sourcesLoaded = false;
+    state.albumCache.allPhotos = null;
+    state.albumCache.bySource.clear();
+  }
+
+  function _getSortedAlbumSources(sources = state.albumSources, sortMode = state.albumSourceGridState.sort || "name") {
+    return [...(sources || [])].sort((a, b) => {
+      if (sortMode === "count") return (b.album_count || 0) - (a.album_count || 0);
+      return (a.name || "").localeCompare(b.name || "", "zh-CN", { numeric: true });
+    });
+  }
+
+  function _shouldShowAlbumTree() {
+    return state.view === "albums" && !!state.curAlbumId && state.albumViewMode === "sources" && state.albumSources.length > 0;
+  }
+
+  function syncAlbumTreeVisibility() {
+    const isBrowse = state.view === "browse";
+    const showAlbumTree = _shouldShowAlbumTree();
+    $("#album-tree-rail")?.classList.toggle("hidden", !showAlbumTree);
+    $("#btn-toggle-tree")?.classList.toggle("hidden", !isBrowse && !showAlbumTree);
+  }
+
+  function selectAlbumSource(src) {
+    if (!src || !state.curAlbumId) return;
+    if (state.albumViewMode === "sources" && !state.albumSourceFilter) {
+      state.albumCache.sourcesScrollY = window.scrollY || 0;
+    }
+    state.albumSourceFilter = {
+      dirPath: src.dir_path,
+      recursive: Boolean(src.recursive),
+      name: _sourceDisplayName(src, state.albumSources),
+    };
+    window.scrollTo(0, 0);
+    loadAlbumsView(true);
+  }
+
+  function exitAlbumSourceFilter() {
+    if (!state.albumSourceFilter) return false;
+    state.albumSourceFilter = null;
+    loadAlbumsView(true);
+    return true;
+  }
+
+  function _getAlbumSourceNeighbors() {
+    if (state.view !== "albums" || !state.curAlbumId || !state.albumSourceFilter || state.albumSources.length <= 1) {
+      return { prev: null, next: null, index: -1, total: 0 };
+    }
+    const sorted = _getSortedAlbumSources();
+    const idx = sorted.findIndex((s) => _isAlbumSourceFilterActive(s));
+    if (idx < 0) return { prev: null, next: null, index: -1, total: sorted.length };
+    return {
+      prev: idx > 0 ? sorted[idx - 1] : null,
+      next: idx + 1 < sorted.length ? sorted[idx + 1] : null,
+      index: idx,
+      total: sorted.length,
+    };
+  }
+
+  function _buildAlbumSourceSiblingCard(src, direction, total) {
+    const isNext = direction === "next";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sibling-card" + (isNext ? " is-next" : "") + (src ? "" : " is-disabled");
+    if (!src) btn.disabled = true;
+
+    if (src && src.cover_thumb) {
+      const img = document.createElement("img");
+      img.className = "sibling-card-thumb";
+      img.decoding = "async";
+      img.alt = src.name || "";
+      thumbLoader.observe(img, btn, src.cover_thumb);
+      btn.appendChild(img);
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "sibling-card-thumb-empty";
+      empty.innerHTML = icon(isNext ? "chevron-right" : "chevron-left", 18);
+      btn.appendChild(empty);
+    }
+
+    const body = document.createElement("div");
+    body.className = "sibling-card-body";
+    const kicker = document.createElement("div");
+    kicker.className = "sibling-card-kicker";
+    kicker.innerHTML = isNext
+      ? `<span>下一目录</span>${icon("chevron-right", 13)}`
+      : `${icon("chevron-left", 13)}<span>上一目录</span>`;
+    const title = document.createElement("div");
+    title.className = "sibling-card-title";
+    title.textContent = src ? _sourceDisplayName(src, state.albumSources) : (isNext ? "已到最后一个来源" : "已是第一个来源");
+    const meta = document.createElement("div");
+    meta.className = "sibling-card-meta mono";
+    if (src) {
+      meta.textContent = src.dir_total && src.dir_total !== src.album_count
+        ? `${src.album_count} / ${src.dir_total} 项`
+        : `${src.album_count} 项`;
+    } else {
+      meta.textContent = total > 0 ? `共 ${total} 个来源` : "暂无更多目录";
+    }
+    body.append(kicker, title, meta);
+    btn.appendChild(body);
+    if (src) btn.addEventListener("click", () => selectAlbumSource(src));
+    return btn;
+  }
+
+  function renderAlbumSiblingFooter() {
+    if (state.view !== "albums") return;
+    const footer = $("#sibling-nav-footer");
+    if (!footer) return;
+    const nb = _getAlbumSourceNeighbors();
+    const show = state.view === "albums" && !!state.curAlbumId && !!state.albumSourceFilter && nb.total > 1;
+    footer.classList.toggle("hidden", !show);
+    if (!show) {
+      footer.innerHTML = "";
+      return;
+    }
+    footer.innerHTML = "";
+    footer.append(
+      _buildAlbumSourceSiblingCard(nb.prev, "prev", nb.total),
+      _buildAlbumSourceSiblingCard(nb.next, "next", nb.total)
+    );
+  }
+
+  function renderAlbumTree() {
+    const rail = $("#album-tree-rail");
+    const container = $("#album-tree-root");
+    if (!rail || !container) return;
+    if (!_shouldShowAlbumTree()) {
+      container.innerHTML = "";
+      return;
+    }
+    const cntEl = $("#album-tree-count");
+    if (cntEl) cntEl.textContent = `${state.albumSources.length} 册`;
+
+    const prevTop = container.scrollTop;
+    const prevLeft = container.scrollLeft;
+    container.innerHTML = "";
+
+    const kw = (state.albumTreeFilter || "").trim().toLowerCase();
+    const sorted = _getSortedAlbumSources(state.albumSources, state.albumSourceGridState.sort || "name");
+    const filtered = sorted.filter((s) => {
+      if (!kw) return true;
+      return (
+        (s.name || "").toLowerCase().includes(kw) ||
+        (s.dir_path || "").toLowerCase().includes(kw)
+      );
+    });
+
+    const rootRow = document.createElement("div");
+    rootRow.className = "tree-row album-tree-root-row" + (!state.albumSourceFilter ? " active" : "");
+    const allTotal = state.curAlbum ? state.curAlbum.item_count : state.albumSources.reduce((acc, s) => acc + (s.album_count || 0), 0);
+    rootRow.innerHTML = `<span class="tree-caret leaf"></span><span class="tree-folder-ico">${icon("layers", 14)}</span><span class="tree-name">全部目录</span><span class="tree-count mono">${allTotal}</span>`;
+    rootRow.addEventListener("click", () => {
+      exitAlbumSourceFilter();
+      closeMobileTree();
+    });
+    container.appendChild(rootRow);
+
+    if (!filtered.length) {
+      const empty = document.createElement("div");
+      empty.className = "ai-card-sub";
+      empty.style.padding = "12px 14px";
+      empty.textContent = "没有匹配的来源目录";
+      container.appendChild(empty);
+      return;
+    }
+
+    for (const s of filtered) {
+      const active = _isAlbumSourceFilterActive(s);
+      const row = document.createElement("div");
+      row.className = "tree-row" + (active ? " active" : "");
+      row.style.paddingLeft = "14px";
+      row.title = s.dir_path;
+
+      const fico = document.createElement("span");
+      fico.className = "tree-folder-ico";
+      fico.innerHTML = icon(active ? "folder-open" : "folder", 14);
+      const nm = document.createElement("span");
+      nm.className = "tree-name";
+      nm.textContent = _sourceDisplayName(s, state.albumSources);
+      const cnt = document.createElement("span");
+      cnt.className = "tree-count mono";
+      cnt.textContent = s.new_available > 0 ? `${s.album_count} +${s.new_available}` : String(s.album_count);
+
+      row.append(fico, nm, cnt);
+      row.addEventListener("click", () => {
+        selectAlbumSource(s);
+        closeMobileTree();
+      });
+      container.appendChild(row);
+    }
+
+    container.scrollTop = prevTop;
+    container.scrollLeft = prevLeft;
+    const activeRow = container.querySelector(".tree-row.active");
+    if (activeRow) activeRow.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
   function renderAlbumSourcesBar() {
     const bar = $("#album-sources-bar");
+    const gridBar = $("#album-sources-grid-bar");
     if (!bar) return;
     if (state.view !== "albums" || !state.curAlbumId || !state.albumSources.length) {
       bar.classList.add("hidden");
       bar.innerHTML = "";
+      gridBar?.classList.add("hidden");
       return;
     }
     bar.classList.remove("hidden");
     bar.innerHTML = "";
 
-    const lbl = document.createElement("span");
-    lbl.className = "album-sources-bar-label";
-    lbl.innerHTML = `${icon("layers", 13)}<span>来源目录</span>`;
+    const leftWrap = document.createElement("div");
+    leftWrap.className = "album-sources-bar-left";
 
-    const chips = document.createElement("div");
-    chips.className = "album-sources-chips";
-
-    const allChip = document.createElement("button");
-    allChip.type = "button";
-    allChip.className = `album-source-chip ${!state.albumSourceFilter ? "active" : ""}`;
-    const allTotal = state.curAlbum ? state.curAlbum.item_count : state.totalMedia;
-    allChip.innerHTML = `<span class="album-source-chip-name">全部</span><span class="album-source-chip-cnt mono">${allTotal}</span>`;
-    allChip.addEventListener("click", () => {
-      if (!state.albumSourceFilter) return;
-      state.albumSourceFilter = null;
-      loadAlbumsView(true);
-    });
-    chips.appendChild(allChip);
-
-    const visibleSources = state.albumSources.slice(0, 8);
-    for (const s of visibleSources) {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      const active = _isAlbumSourceFilterActive(s);
-      chip.className = `album-source-chip ${active ? "active" : ""}`;
-      chip.title = s.dir_path;
-
-      const nm = document.createElement("span");
-      nm.className = "album-source-chip-name";
-      nm.textContent = s.name || s.dir_path;
-      const cnt = document.createElement("span");
-      cnt.className = "album-source-chip-cnt mono";
-      cnt.textContent = String(s.album_count);
-      chip.append(nm, cnt);
-      if (s.kind === "linked" && s.new_available > 0) {
-        const nw = document.createElement("span");
-        nw.className = "album-source-chip-new mono";
-        nw.title = `目录新增 ${s.new_available} 项未导入`;
-        nw.textContent = `+${s.new_available}`;
-        chip.appendChild(nw);
-      }
-      chip.addEventListener("click", () => {
-        state.albumSourceFilter = active
-          ? null
-          : { dirPath: s.dir_path, recursive: Boolean(s.recursive), name: s.name || s.dir_path };
+    const viewSwitch = document.createElement("div");
+    viewSwitch.className = "album-view-switch";
+    const mkSwBtn = (mode, label) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      const isAct = state.albumViewMode === mode;
+      b.className = `album-view-sw-btn ${isAct ? "active" : ""}`;
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        if (state.albumViewMode === mode && !state.albumSourceFilter) return;
+        state.albumSourceFilter = null;
+        setAlbumViewMode(mode);
         loadAlbumsView(true);
       });
-      chips.appendChild(chip);
+      return b;
+    };
+    viewSwitch.append(mkSwBtn("photos", "照片"), mkSwBtn("sources", `按目录 (${state.albumSources.length})`));
+    leftWrap.appendChild(viewSwitch);
+
+    if (state.albumSourceFilter) {
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn btn-xs album-back-level-btn";
+      upBtn.title = "返回上一级 (Esc / Backspace)";
+      upBtn.innerHTML = `${icon("corner-left-up", 13)}<span>${state.albumViewMode === "sources" ? "返回目录" : "返回全部"}</span>`;
+      upBtn.addEventListener("click", () => exitAlbumSourceFilter());
+
+      const curLbl = document.createElement("span");
+      curLbl.className = "album-cur-source-label";
+      curLbl.textContent = state.albumSourceFilter.name || "";
+      curLbl.title = state.albumSourceFilter.dirPath || "";
+      leftWrap.append(upBtn, curLbl);
     }
 
-    if (state.albumSources.length > visibleSources.length) {
-      const moreChip = document.createElement("button");
-      moreChip.type = "button";
-      moreChip.className = "album-source-chip";
-      moreChip.textContent = `+${state.albumSources.length - visibleSources.length} 更多…`;
-      moreChip.addEventListener("click", () => openAlbumSourcesModal());
-      chips.appendChild(moreChip);
+    bar.appendChild(leftWrap);
+  }
+
+  function renderAlbumSourcesGrid() {
+    const sec = $("#dirs-section");
+    const grid = $("#dir-grid");
+    const gridBar = $("#album-sources-grid-bar");
+    if (!sec || !grid) return;
+
+    if (gridBar) {
+      gridBar.classList.remove("hidden");
+      if ($("#album-sources-grid-search")) $("#album-sources-grid-search").value = state.albumSourceGridState.query || "";
+      if ($("#album-sources-grid-sort")) $("#album-sources-grid-sort").value = state.albumSourceGridState.sort || "name";
     }
 
-    const manageBtn = document.createElement("button");
-    manageBtn.type = "button";
-    manageBtn.className = "btn btn-xs album-sources-manage-btn";
-    manageBtn.innerHTML = `${icon("sliders-horizontal", 13)}<span>管理来源 (${state.albumSources.length})</span>`;
-    manageBtn.addEventListener("click", () => openAlbumSourcesModal());
+    grid.innerHTML = "";
+    grid.classList.remove("is-select-mode");
+    const kw = (state.albumSourceGridState.query || "").trim().toLowerCase();
+    const sortMode = state.albumSourceGridState.sort || "name";
 
-    bar.append(lbl, chips, manageBtn);
+    const sortedAll = _getSortedAlbumSources(state.albumSources, sortMode);
+    const items = sortedAll.filter((s) => {
+      if (!kw) return true;
+      return (s.name || "").toLowerCase().includes(kw) || (s.dir_path || "").toLowerCase().includes(kw);
+    });
+
+    if (!items.length) {
+      sec.classList.add("hidden");
+      $("#empty-state").classList.remove("hidden");
+      $("#empty-title").textContent = kw ? "未找到匹配的来源目录" : "暂无来源目录";
+      $("#empty-desc").textContent = kw ? "尝试更换搜索关键词" : "点击顶部「导入文件夹」可连续勾选多个目录加入本相册。";
+      return;
+    }
+
+    $("#empty-state").classList.add("hidden");
+    sec.classList.remove("hidden");
+    $("#dirs-section-title").textContent = "相册来源目录";
+    $("#dirs-section-count").textContent = `${items.length} 个`;
+
+    const buildSourceCard = (s, idx) => {
+      const card = document.createElement("article");
+      card.className = "dir-card album-source-card";
+      card.style.animationDelay = `${Math.min(idx, 12) * 14}ms`;
+
+      const cov = document.createElement("div");
+      cov.className = "dir-cover-wrap";
+      if (s.cover_thumb) {
+        const img = document.createElement("img");
+        img.className = "dir-cover-img";
+        img.decoding = "async";
+        img.alt = s.name || "";
+        thumbLoader.observe(img, cov, s.cover_thumb);
+        cov.appendChild(img);
+      } else {
+        cov.innerHTML = `<div class="dir-cover-empty">暂无封面</div>`;
+      }
+
+      if (s.new_available > 0) {
+        const badge = document.createElement("span");
+        badge.className = "dir-badge-video mono";
+        badge.textContent = `+${s.new_available}`;
+        badge.title = s.kind === "linked" ? `原目录新增 ${s.new_available} 项` : `原目录另有 ${s.new_available} 项`;
+        cov.appendChild(badge);
+      }
+
+      const acts = document.createElement("div");
+      acts.className = "dir-card-actions";
+      if (s.exists && (s.kind === "derived" || s.new_available > 0)) {
+        const sy = document.createElement("button");
+        sy.type = "button";
+        sy.className = "mini-float-btn";
+        sy.innerHTML = icon("refresh-cw", 13);
+        sy.title = s.kind === "linked" ? "同步新增" : "关联同步";
+        sy.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const payload = s.source_id != null ? { source_id: s.source_id } : { dir_path: s.dir_path, recursive: false };
+          const r = await apiJson(`/api/albums/${state.curAlbumId}/sources/sync`, "POST", payload);
+          invalidateAlbumCache();
+          toast(r.added > 0 ? `已补充导入 ${r.added} 项` : "已同步（暂无新增）");
+          await loadAlbumsView(true, { forceRefresh: true });
+        });
+        acts.appendChild(sy);
+      }
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "mini-float-btn del";
+      rm.innerHTML = icon("trash-2", 13);
+      rm.title = "从相册移出该来源（不删原文件）";
+      rm.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const disp = _sourceDisplayName(s, state.albumSources);
+        showTrashConfirm(
+          `确定将来源「${disp}」及其中 ${s.album_count} 项移出相册吗？硬盘原文件不会被删除。`,
+          async () => {
+            const payload = s.source_id != null
+              ? { source_id: s.source_id, remove_media: true }
+              : { dir_path: s.dir_path, recursive: false, remove_media: true };
+            await apiJson(`/api/albums/${state.curAlbumId}/sources`, "DELETE", payload);
+            invalidateAlbumCache();
+            toast(`已移出来源「${disp}」`);
+            await loadAlbumsView(true, { forceRefresh: true });
+          },
+          { title: "移除相册来源", okLabel: "移出相册" }
+        );
+      });
+      acts.appendChild(rm);
+      cov.appendChild(acts);
+
+      const body = document.createElement("div");
+      body.className = "dir-card-body";
+      const tt = document.createElement("div");
+      tt.className = "dir-card-title";
+      tt.textContent = _sourceDisplayName(s, state.albumSources);
+      tt.title = s.dir_path;
+      const mt = document.createElement("div");
+      mt.className = "dir-card-meta mono";
+      const cntTxt = s.dir_total && s.dir_total !== s.album_count ? `${s.album_count} / ${s.dir_total} 项` : `${s.album_count} 项`;
+      mt.innerHTML = `<span>${cntTxt}</span><span>${s.kind === "linked" ? "已关联" : "零散来源"}</span>`;
+      body.append(tt, mt);
+
+      card.append(cov, body);
+      card.addEventListener("click", () => selectAlbumSource(s));
+      return card;
+    };
+
+    const frag = document.createDocumentFragment();
+    items.forEach((s, idx) => frag.appendChild(buildSourceCard(s, idx)));
+    grid.appendChild(frag);
+  }
+
+  function _getFilteredModalSources() {
+    const ms = state.albumSourceModalState;
+    const kw = (ms.query || "").trim().toLowerCase();
+    const tab = ms.tab || "all";
+    const sortMode = ms.sort || "grouped";
+
+    let list = state.albumSources.filter((s) => {
+      if (tab === "new" && !(s.new_available > 0)) return false;
+      if (tab === "linked" && s.kind !== "linked") return false;
+      if (tab === "derived" && s.kind === "linked") return false;
+      if (tab === "missing" && s.exists) return false;
+      if (kw) {
+        const hay = `${s.name || ""} ${s.dir_path || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    list = [...list].sort((a, b) => {
+      if (sortMode === "count") return (b.album_count || 0) - (a.album_count || 0);
+      if (sortMode === "recent") return (b.added_at || 0) - (a.added_at || 0);
+      if (sortMode === "grouped") {
+        const pa = _parentOfPath(a.dir_path);
+        const pb = _parentOfPath(b.dir_path);
+        if (pa !== pb) return pa.localeCompare(pb, "zh-CN");
+      }
+      return (a.name || "").localeCompare(b.name || "", "zh-CN");
+    });
+    return list;
+  }
+
+  function _updateAlbumSourcesBatchBar(filteredSources) {
+    const bar = $("#album-sources-batch-bar");
+    if (!bar) return;
+    const validKeys = new Set(state.albumSources.map(_albumSourceKey));
+    for (const k of Array.from(state.albumSourceModalState.selectedKeys)) {
+      if (!validKeys.has(k)) state.albumSourceModalState.selectedKeys.delete(k);
+    }
+    const selCnt = state.albumSourceModalState.selectedKeys.size;
+    bar.classList.toggle("hidden", selCnt === 0);
+    if ($("#album-sources-sel-cnt")) $("#album-sources-sel-cnt").textContent = `已选 ${selCnt} 个来源`;
+    const allSel = filteredSources.length > 0 && filteredSources.every((s) => state.albumSourceModalState.selectedKeys.has(_albumSourceKey(s)));
+    if ($("#btn-album-sources-sel-all")) {
+      $("#btn-album-sources-sel-all").textContent = allSel ? "取消全选" : `全选筛选 (${filteredSources.length})`;
+    }
   }
 
   function renderAlbumSourcesModal() {
@@ -3895,7 +5272,6 @@
     if (titleEl) titleEl.textContent = `来源管理 · ${albName}`;
 
     const linked = state.albumSources.filter((s) => s.kind === "linked");
-    const derived = state.albumSources.filter((s) => s.kind !== "linked");
     const syncAllBtn = $("#btn-album-sources-sync-all");
     if (syncAllBtn) {
       const totalNew = linked.reduce((acc, s) => acc + (s.new_available || 0), 0);
@@ -3908,30 +5284,65 @@
     const summaryEl = $("#album-sources-summary");
     if (summaryEl) {
       summaryEl.textContent = state.albumSources.length
-        ? `共 ${state.albumSources.length} 个聚合来源（移除来源仅移出本相册，不删除硬盘原文件）`
-        : "当前相册还没有任何照片或来源目录，可点击右侧「导入文件夹」整套聚合。";
+        ? `共 ${state.albumSources.length} 个来源（移除仅移出相册，不删原文件）`
+        : "当前相册还没有任何来源目录，可点击「导入文件夹」连续勾选添加。";
     }
 
+    const ms = state.albumSourceModalState;
+    if ($("#album-sources-search")) $("#album-sources-search").value = ms.query || "";
+    if ($("#album-sources-sort")) $("#album-sources-sort").value = ms.sort || "grouped";
+
+    const counts = {
+      all: state.albumSources.length,
+      new: state.albumSources.filter((s) => s.new_available > 0).length,
+      linked: linked.length,
+      derived: state.albumSources.filter((s) => s.kind !== "linked").length,
+      missing: state.albumSources.filter((s) => !s.exists).length,
+    };
+    const labels = { all: "全部", new: "有新增", linked: "已关联", derived: "零散", missing: "失效" };
+    $$("#album-sources-filter-tabs .album-src-tab").forEach((btn) => {
+      const t = btn.dataset.srctab;
+      btn.classList.toggle("active", t === ms.tab);
+      btn.textContent = counts[t] > 0 || t === "all" ? `${labels[t]} ${counts[t]}` : labels[t];
+    });
+
+    const filtered = _getFilteredModalSources();
+    _updateAlbumSourcesBatchBar(filtered);
+
     list.innerHTML = "";
-    if (!state.albumSources.length) {
+    if (!filtered.length) {
       const empty = document.createElement("div");
       empty.className = "album-pick-empty";
-      empty.textContent = "暂无来源目录";
+      empty.textContent = state.albumSources.length ? "没有符合当前筛选条件的来源目录" : "暂无来源目录";
       list.appendChild(empty);
       return;
     }
 
     const buildRow = (s) => {
+      const skey = _albumSourceKey(s);
+      const isChecked = ms.selectedKeys.has(skey);
       const row = document.createElement("div");
-      row.className = `album-source-row ${_isAlbumSourceFilterActive(s) ? "is-active" : ""}`;
+      row.className = `album-source-row ${_isAlbumSourceFilterActive(s) ? "is-active" : ""} ${isChecked ? "is-checked" : ""}`;
+
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.className = "album-source-row-chk";
+      chk.checked = isChecked;
+      chk.title = "勾选以批量移出相册";
+      chk.addEventListener("change", () => {
+        if (chk.checked) ms.selectedKeys.add(skey);
+        else ms.selectedKeys.delete(skey);
+        row.classList.toggle("is-checked", chk.checked);
+        _updateAlbumSourcesBatchBar(filtered);
+      });
+      row.appendChild(chk);
 
       if (s.cover_thumb) {
         const img = document.createElement("img");
         img.className = "album-source-thumb";
-        img.loading = "lazy";
         img.decoding = "async";
         img.alt = s.name || "";
-        img.src = thumbLoader.getLoadedUrl(s.cover_thumb) || s.cover_thumb;
+        uiThumbLoader.observe(img, null, s.cover_thumb);
         row.appendChild(img);
       } else {
         const emp = document.createElement("div");
@@ -3947,8 +5358,8 @@
       titleRow.className = "album-source-title-row";
       const nm = document.createElement("span");
       nm.className = "album-source-title";
-      nm.textContent = s.name || s.dir_path;
-      nm.title = s.name || s.dir_path;
+      nm.textContent = _sourceDisplayName(s, state.albumSources);
+      nm.title = s.dir_path;
       titleRow.appendChild(nm);
 
       const scopeBadge = document.createElement("span");
@@ -3990,11 +5401,12 @@
       filterBtn.className = `btn btn-xs ${_isAlbumSourceFilterActive(s) ? "btn-primary" : ""}`;
       filterBtn.textContent = _isAlbumSourceFilterActive(s) ? "取消筛选" : "筛选";
       filterBtn.addEventListener("click", () => {
-        state.albumSourceFilter = _isAlbumSourceFilterActive(s)
-          ? null
-          : { dirPath: s.dir_path, recursive: Boolean(s.recursive), name: s.name || s.dir_path };
         closeModal("modal-album-sources");
-        loadAlbumsView(true);
+        if (_isAlbumSourceFilterActive(s)) {
+          exitAlbumSourceFilter();
+        } else {
+          selectAlbumSource(s);
+        }
       });
       acts.appendChild(filterBtn);
 
@@ -4002,7 +5414,7 @@
         const syncBtn = document.createElement("button");
         syncBtn.type = "button";
         syncBtn.className = "btn btn-xs";
-        syncBtn.textContent = s.kind === "linked" ? "同步新增" : "关联同步";
+        syncBtn.textContent = s.kind === "linked" ? "同步" : "关联";
         syncBtn.addEventListener("click", async () => {
           syncBtn.disabled = true;
           try {
@@ -4010,8 +5422,9 @@
               ? { source_id: s.source_id }
               : { dir_path: s.dir_path, recursive: false };
             const r = await apiJson(`/api/albums/${state.curAlbumId}/sources/sync`, "POST", payload);
+            invalidateAlbumCache();
             toast(r.added > 0 ? `已从「${s.name}」补充导入 ${r.added} 项` : `已关联「${s.name}」（暂无新增项目）`);
-            await loadAlbumsView(true);
+            await loadAlbumsView(true, { forceRefresh: true });
             renderAlbumSourcesModal();
           } catch (e) {
             toast(e.message);
@@ -4033,6 +5446,7 @@
           state.curAlbum = null;
           state.albumSources = [];
           state.albumSourceFilter = null;
+          invalidateAlbumCache({ clearAlbum: true });
           openFolder(s.dir_path);
         });
         acts.appendChild(jumpBtn);
@@ -4043,17 +5457,20 @@
       rmBtn.className = "btn btn-xs btn-danger-soft";
       rmBtn.textContent = "移除";
       rmBtn.addEventListener("click", () => {
+        const disp = _sourceDisplayName(s, state.albumSources);
         showTrashConfirm(
-          `确定将来源「${s.name}」及其中 ${s.album_count} 项从相册「${albName}」移除吗？硬盘上的原图文件不会被删除。`,
+          `确定将来源「${disp}」及其中 ${s.album_count} 项从相册「${albName}」移除吗？硬盘上的原图文件不会被删除。`,
           async () => {
             try {
               const payload = s.source_id != null
                 ? { source_id: s.source_id, remove_media: true }
                 : { dir_path: s.dir_path, recursive: false, remove_media: true };
               const r = await apiJson(`/api/albums/${state.curAlbumId}/sources`, "DELETE", payload);
+              ms.selectedKeys.delete(skey);
               if (_isAlbumSourceFilterActive(s)) state.albumSourceFilter = null;
-              toast(`已移出来源「${s.name}」（移除 ${r.removed_media ?? s.album_count} 项，硬盘原文件未删除）`);
-              await loadAlbumsView(true);
+              invalidateAlbumCache();
+              toast(`已移出来源「${disp}」（移除 ${r.removed_media ?? s.album_count} 项，硬盘原文件未删除）`);
+              await loadAlbumsView(true, { forceRefresh: true });
               renderAlbumSourcesModal();
             } catch (e) {
               toast(e.message);
@@ -4068,24 +5485,37 @@
       return row;
     };
 
-    if (linked.length) {
-      const h = document.createElement("div");
-      h.className = "album-sources-group-title";
-      h.textContent = `已关联来源文件夹（${linked.length}）`;
-      list.appendChild(h);
-      for (const s of linked) list.appendChild(buildRow(s));
-    }
-    if (derived.length) {
-      const h = document.createElement("div");
-      h.className = "album-sources-group-title";
-      h.textContent = `其他来源目录 · 零散加入 / 历史导入（${derived.length}）`;
-      list.appendChild(h);
-      for (const s of derived) list.appendChild(buildRow(s));
+    if (ms.sort === "grouped" && filtered.length >= 4) {
+      const groups = new Map();
+      for (const s of filtered) {
+        const par = _parentOfPath(s.dir_path) || "/";
+        if (!groups.has(par)) groups.set(par, []);
+        groups.get(par).push(s);
+      }
+      for (const [par, rows] of groups.entries()) {
+        const totalInGrp = rows.reduce((acc, x) => acc + (x.album_count || 0), 0);
+        const det = document.createElement("details");
+        det.className = "album-source-parent-group";
+        det.open = true;
+        const sum = document.createElement("summary");
+        sum.className = "album-source-parent-summary";
+        const parLbl = par.split("/").slice(-2).join("/") || par;
+        sum.innerHTML = `<span class="album-source-parent-name" title="${par}">${parLbl}</span><span class="album-source-parent-meta mono">${rows.length} 个目录 · ${totalInGrp} 项</span>`;
+        det.appendChild(sum);
+        const inner = document.createElement("div");
+        inner.className = "album-source-parent-items";
+        rows.forEach((s) => inner.appendChild(buildRow(s)));
+        det.appendChild(inner);
+        list.appendChild(det);
+      }
+    } else {
+      filtered.forEach((s) => list.appendChild(buildRow(s)));
     }
   }
 
   async function openAlbumSourcesModal() {
     if (!state.curAlbumId) return;
+    state.albumSourceModalState.selectedKeys.clear();
     $("#modal-album-sources")?.classList.remove("hidden");
     renderAlbumSourcesModal();
     try {
@@ -4099,8 +5529,59 @@
     }
   }
 
-  async function loadAlbumsView(reset = true) {
-    if (reset) thumbLoader.reset();
+  function renderAlbumViewFromState({ restoreSourcesScroll = false } = {}) {
+    const alb = state.curAlbum;
+    if (!alb) return;
+    const srcLbl = $("#btn-album-sources-lbl");
+    if (srcLbl) {
+      srcLbl.textContent = state.albumSources.length > 0 ? `来源管理 (${state.albumSources.length})` : "来源管理";
+    }
+    const backLbl = $("#btn-album-back span:last-child");
+    if (backLbl) {
+      backLbl.textContent = state.albumSourceFilter
+        ? (state.albumViewMode === "sources" ? "返回目录" : "返回全部")
+        : "返回相册列表";
+    }
+    state.subdirs = [];
+    const showSourcesGrid = state.albumViewMode === "sources" && !state.albumSourceFilter && state.albumSources.length > 0;
+    $("#page-title").textContent = alb.name;
+    if (state.albumSourceFilter) {
+      $("#page-meta").textContent = `自定义相册 · 来源「${state.albumSourceFilter.name}」${state.totalMedia} / ${alb.item_count} 项`;
+    } else if (state.albumSources.length > 0) {
+      $("#page-meta").textContent = `自定义相册 · 共 ${alb.item_count} 项 · 聚合自 ${state.albumSources.length} 个来源`;
+    } else {
+      $("#page-meta").textContent = `自定义相册 · 共 ${alb.item_count} 项`;
+    }
+    $("#btn-album-reader")?.classList.toggle("hidden", showSourcesGrid || state.totalMedia === 0);
+    $("#btn-album-select")?.classList.toggle("hidden", showSourcesGrid || state.totalMedia === 0);
+    syncAlbumTreeVisibility();
+    renderAlbumSourcesBar();
+    renderAlbumTree();
+    if ($("#modal-album-sources") && !$("#modal-album-sources").classList.contains("hidden")) {
+      renderAlbumSourcesModal();
+    }
+    if ($("#modal-picker") && !$("#modal-picker").classList.contains("hidden") && pickerState.mode === "gallery" && pickerState.continuous) {
+      renderGalleryPickerList();
+      updatePickerContinuousUI();
+    }
+    if (showSourcesGrid) {
+      renderAlbumSourcesGrid();
+      $("#media-section").classList.add("hidden");
+      renderAlbumSiblingFooter();
+      if (restoreSourcesScroll && state.albumCache.sourcesScrollY > 0) {
+        const sy = state.albumCache.sourcesScrollY;
+        requestAnimationFrame(() => window.scrollTo(0, sy));
+      }
+    } else {
+      $("#album-sources-grid-bar")?.classList.add("hidden");
+      renderSubdirs();
+      renderMediaGrid(true);
+      renderAlbumSiblingFooter();
+    }
+  }
+
+  async function loadAlbumsView(reset = true, { forceRefresh = false } = {}) {
+    const seq = ++albumLoadSeq;
     const inSingleAlbum = !!state.curAlbumId;
     $("#btn-new-album").classList.toggle("hidden", inSingleAlbum);
     $("#btn-album-back").classList.toggle("hidden", !inSingleAlbum);
@@ -4113,56 +5594,136 @@
     $("#btn-albums-refresh")?.classList.toggle("hidden", false);
 
     if (inSingleAlbum) {
+      const aid = Number(state.curAlbumId);
+      const switchedAlbum = state.albumCache.albumId !== aid;
+      if (switchedAlbum) {
+        invalidateAlbumCache({ clearAlbum: true });
+        state.albumCache.albumId = aid;
+        state.albumSources = [];
+        state.albumCache.sourcesScrollY = 0;
+      } else if (forceRefresh) {
+        invalidateAlbumCache({ clearAlbum: false });
+      }
       if (reset) state.page = 1;
+
+      const wantSourcesGrid = state.albumViewMode === "sources" && !state.albumSourceFilter;
+      // Fast Path A: Directory grid already cached in memory -> 0 network calls
+      if (reset && !forceRefresh && wantSourcesGrid && state.albumCache.sourcesLoaded && state.albumSources.length > 0 && state.curAlbum) {
+        thumbLoader.reset();
+        state.media = [];
+        state.totalMedia = Number(state.curAlbum.item_count || 0);
+        state.hasMore = false;
+        renderAlbumViewFromState({ restoreSourcesScroll: true });
+        return;
+      }
+      // Fast Path B: All-album photos page 1 cached in memory -> 0 network calls
+      if (reset && !forceRefresh && !wantSourcesGrid && !state.albumSourceFilter && state.albumCache.allPhotos && state.curAlbum) {
+        thumbLoader.reset();
+        const c = state.albumCache.allPhotos;
+        state.media = c.media;
+        state.totalMedia = c.total;
+        state.hasMore = c.hasMore;
+        state.page = c.page;
+        renderAlbumViewFromState();
+        return;
+      }
+      // Fast Path C: Filtered source photos cached in memory -> 0 network calls
+      const fKey = _albumSourceFilterKey();
+      if (reset && !forceRefresh && fKey && state.albumCache.bySource.has(fKey) && state.curAlbum) {
+        thumbLoader.reset();
+        const c = state.albumCache.bySource.get(fKey);
+        state.media = c.media;
+        state.totalMedia = c.total;
+        state.hasMore = c.hasMore;
+        state.page = c.page;
+        renderAlbumViewFromState();
+        return;
+      }
+
+      if (reset) thumbLoader.reset();
       const qs = new URLSearchParams({ page: String(state.page), page_size: "120" });
       if (state.albumSourceFilter && state.albumSourceFilter.dirPath) {
         qs.set("source_dir", state.albumSourceFilter.dirPath);
         qs.set("source_recursive", state.albumSourceFilter.recursive ? "1" : "0");
       }
-      let res = await apiGet(`/api/albums/${state.curAlbumId}?${qs.toString()}`);
+      if (!forceRefresh && state.albumCache.sourcesLoaded) {
+        qs.set("include_sources", "0");
+      }
+      const skipMediaOnInitialSources = reset && wantSourcesGrid && !state.albumCache.sourcesLoaded;
+      if (skipMediaOnInitialSources) {
+        qs.set("include_media", "0");
+      }
+
+      let res = await apiGet(`/api/albums/${aid}?${qs.toString()}`);
+      if (seq !== albumLoadSeq) return;
       state.curAlbum = res.album;
-      state.albumSources = res.sources || [];
+      if (Array.isArray(res.sources)) {
+        state.albumSources = res.sources;
+        state.albumCache.sourcesLoaded = true;
+      }
+
       if (
         state.albumSourceFilter &&
         !state.albumSources.some((s) => _isAlbumSourceFilterActive(s))
       ) {
         state.albumSourceFilter = null;
-        res = await apiGet(`/api/albums/${state.curAlbumId}?page=${state.page}&page_size=120`);
+        res = await apiGet(`/api/albums/${aid}?page=${state.page}&page_size=120&include_sources=0`);
+        if (seq !== albumLoadSeq) return;
         state.curAlbum = res.album;
-        state.albumSources = res.sources || [];
       }
-      const srcLbl = $("#btn-album-sources-lbl");
-      if (srcLbl) {
-        srcLbl.textContent = state.albumSources.length > 0 ? `来源管理 (${state.albumSources.length})` : "来源管理";
+
+      if (skipMediaOnInitialSources && state.albumSources.length === 0) {
+        res = await apiGet(`/api/albums/${aid}?page=1&page_size=120&include_sources=0`);
+        if (seq !== albumLoadSeq) return;
+        state.curAlbum = res.album;
       }
-      state.subdirs = [];
-      state.media = reset ? res.media : state.media.concat(res.media);
-      state.totalMedia = res.pagination.total;
-      state.hasMore = res.pagination.has_more;
-      $("#page-title").textContent = res.album.name;
-      if (state.albumSourceFilter) {
-        $("#page-meta").textContent = `自定义相册 · 来源「${state.albumSourceFilter.name}」${state.totalMedia} / ${res.album.item_count} 项`;
-      } else if (state.albumSources.length > 0) {
-        $("#page-meta").textContent = `自定义相册 · 共 ${res.album.item_count} 项 · 聚合自 ${state.albumSources.length} 个来源`;
+
+      const showSourcesGrid = state.albumViewMode === "sources" && !state.albumSourceFilter && state.albumSources.length > 0;
+      if (!showSourcesGrid) {
+        state.media = reset ? (res.media || []) : state.media.concat(res.media || []);
+        state.totalMedia = res.pagination.total;
+        state.hasMore = res.pagination.has_more;
+        if (reset && state.albumCache.albumId === aid) {
+          const entry = {
+            media: [...state.media],
+            total: state.totalMedia,
+            hasMore: state.hasMore,
+            page: state.page,
+          };
+          if (fKey) state.albumCache.bySource.set(fKey, entry);
+          else if (qs.get("include_media") !== "0") state.albumCache.allPhotos = entry;
+        }
       } else {
-        $("#page-meta").textContent = `自定义相册 · 共 ${res.album.item_count} 项`;
+        state.media = [];
+        state.totalMedia = Number(res.album.item_count || 0);
+        state.hasMore = false;
       }
-      $("#btn-album-reader")?.classList.toggle("hidden", state.totalMedia === 0);
-      $("#btn-album-select")?.classList.toggle("hidden", state.totalMedia === 0);
-      renderAlbumSourcesBar();
-      if ($("#modal-album-sources") && !$("#modal-album-sources").classList.contains("hidden")) {
-        renderAlbumSourcesModal();
+
+      if (reset) {
+        renderAlbumViewFromState({ restoreSourcesScroll: showSourcesGrid });
+      } else {
+        if (fKey) {
+          state.albumCache.bySource.set(fKey, { media: [...state.media], total: state.totalMedia, hasMore: state.hasMore, page: state.page });
+        } else {
+          state.albumCache.allPhotos = { media: [...state.media], total: state.totalMedia, hasMore: state.hasMore, page: state.page };
+        }
+        renderMediaGrid(false);
       }
-      renderSubdirs();
-      renderMediaGrid(reset);
       return;
     }
 
+    if (reset) thumbLoader.reset();
     state.albumSources = [];
     state.albumSourceFilter = null;
+    invalidateAlbumCache({ clearAlbum: true });
+    syncAlbumTreeVisibility();
     renderAlbumSourcesBar();
+    renderAlbumSiblingFooter();
+    const backLbl = $("#btn-album-back span:last-child");
+    if (backLbl) backLbl.textContent = "返回相册列表";
     state.hasMore = false;
     const res = await apiGet("/api/albums");
+    if (seq !== albumLoadSeq) return;
     state.subdirs = [];
     state.media = [];
     state.totalMedia = 0;
@@ -5094,7 +6655,7 @@
         const img = document.createElement("img");
         img.className = "media-thumb";
         img.decoding = "async";
-        thumbLoader.observe(img, box, m.thumb_sm);
+        thumbLoader.observe(img, box, m.thumb_sm, `${Math.round(m.mtime || 0)}:${m.size || 0}`);
         box.appendChild(img);
 
         if (m.writable) {
@@ -5148,6 +6709,8 @@
     const mem = thumbLoader.getLoadedUrl(url);
     if (mem) {
       img.src = mem;
+    } else if (parseBatchThumbUrl(url)) {
+      uiThumbLoader.observe(img, null, url);
     } else {
       img.loading = "lazy";
       img.fetchPriority = "low";
@@ -5673,7 +7236,13 @@
 
   // --- Viewer 1: Windowed-HDR-Safe Lightbox + Custom Video Player ---
   const preloadedUrls = new Set();
-  const stripThumbLoader = new ThumbScheduler(2);
+  const stripThumbLoader = new ThumbScheduler(isH2OrH3 ? 4 : 2, {
+    batchMode: true,
+    maxBatchStreams: 1,
+    batchSize: 24,
+    coalesceMs: 16,
+    pruneOffscreen: false,
+  });
   let browserPreloadControllers = [];
   let stripState = { mode: "", mediaRef: null, start: 0, end: 0 };
 
@@ -5715,9 +7284,16 @@
   function preloadNeighbors(centerIdx) {
     abortBrowserPreloads();
     const prefetchIds = [];
-    for (const off of [1, 2, 3, -1]) {
+    let vidPrefetchCount = 0;
+    for (const off of [1, -1, 2, 3]) {
       const nb = state.media[centerIdx + off];
-      if (nb && nb.kind === "image") prefetchIds.push(nb.id);
+      if (!nb) continue;
+      if (nb.kind === "image") {
+        prefetchIds.push(nb.id);
+      } else if (nb.kind === "video" && vidPrefetchCount < 2) {
+        prefetchIds.push(nb.id);
+        vidPrefetchCount += 1;
+      }
     }
     if (prefetchIds.length) {
       fetch("/api/thumb/prefetch", {
@@ -5726,7 +7302,7 @@
         body: JSON.stringify({ media_ids: prefetchIds, mode: "auto" }),
       }).catch(() => {});
     }
-    for (const off of [1, -1]) {
+    for (const off of [1, -1, 2]) {
       const nb = state.media[centerIdx + off];
       if (nb && nb.kind === "image") preloadImage(getDisplayUrl(nb));
     }
@@ -5880,7 +7456,7 @@
         img.src = mem;
         img.classList.add("img-fade", "loaded");
       } else {
-        stripThumbLoader.observe(img, el, m.thumb_sm);
+        stripThumbLoader.observe(img, el, m.thumb_sm, `${Math.round(m.mtime || 0)}:${m.size || 0}`);
       }
       el.appendChild(img);
       el.addEventListener("click", () => {
@@ -6104,10 +7680,12 @@
     const vidEl = $("#lb-video");
     const dur = state.lbTranscode && m && m.duration ? Number(m.duration) : (Number.isFinite(vidEl.duration) ? vidEl.duration : Number((m && m.duration) || 0));
     const cur = state.lbTranscode ? Math.min(dur || 0, (state.lbTranscodeSeek || 0) + (vidEl.currentTime || 0)) : (vidEl.currentTime || 0);
-    const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
-    $("#vp-played").style.width = `${pct}%`;
-    $("#vp-thumb").style.left = `${pct}%`;
-    $("#vp-time").textContent = `${fmtDuration(cur) || "00:00"} / ${fmtDuration(dur) || "00:00"}`;
+    if (!state.vpScrubbing) {
+      const pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
+      $("#vp-played").style.width = `${pct}%`;
+      $("#vp-thumb").style.left = `${pct}%`;
+      $("#vp-time").textContent = `${fmtDuration(cur) || "00:00"} / ${fmtDuration(dur) || "00:00"}`;
+    }
 
     let bufPct = 0;
     try {
@@ -6175,6 +7753,7 @@
     $("#menu-same-day").classList.toggle("hidden", !m.day_key);
     $("#menu-fit-toggle")?.classList.toggle("hidden", m.kind !== "image");
     $("#menu-transcode").classList.toggle("hidden", m.kind !== "video");
+    $("#menu-copy-video-url")?.classList.toggle("hidden", m.kind !== "video");
 
     const imgEl = $("#lb-img");
     const vidEl = $("#lb-video");
@@ -6185,6 +7764,7 @@
       $("#lb-live-btn")?.classList.toggle("hidden", !m.is_live);
       vidEl.pause();
       vidEl.removeAttribute("src");
+      vidEl.load();
       vidEl.removeAttribute("poster");
       vidEl.classList.add("hidden");
       $("#vp-center-play").classList.add("hidden");
@@ -6243,10 +7823,12 @@
       // Reuse cached sm thumbnail to avoid an extra cold HDD ffmpeg seek on thumb_md
       vidEl.poster = thumbLoader.getLoadedUrl(m.thumb_sm) || m.thumb_sm;
       state.lbTranscode = !!m.prefer_transcode;
+      state.lbTranscodeMode = "auto";
       state.lbTranscodeSeek = 0;
       const savedVid = state.uiStateEnabled ? state.videoPositions[String(m.id)] : null;
       const resumeSec = savedVid && savedVid.t >= 3 && (!m.duration || savedVid.t < m.duration * 0.95) ? savedVid.t : 0;
       loadLightboxVideo(m, resumeSec, autoPlayVideo);
+      preloadNeighbors(state.lbIndex);
       if (resumeSec >= 3) showOsd(`已定位至上次进度 ${fmtDuration(resumeSec)}`);
     }
 
@@ -6261,12 +7843,19 @@
 
   function loadLightboxVideo(m, seekSec = 0, autoPlay = false) {
     const vidEl = $("#lb-video");
-    vidEl.preload = autoPlay ? "auto" : "metadata";
     vidEl.volume = Number.isFinite(state.vpVolume) ? state.vpVolume : 1;
     if (state.lbTranscode) {
+      vidEl.preload = autoPlay ? "auto" : "metadata";
       state.lbTranscodeSeek = Math.max(0, Number(seekSec) || 0);
-      vidEl.src = state.lbTranscodeSeek > 0 ? `${m.transcode_url}?t=${state.lbTranscodeSeek.toFixed(1)}` : m.transcode_url;
+      const params = new URLSearchParams();
+      if (state.lbTranscodeSeek > 0) params.set("t", state.lbTranscodeSeek.toFixed(1));
+      if (state.lbTranscodeMode && state.lbTranscodeMode !== "auto") {
+        params.set("mode", state.lbTranscodeMode);
+      }
+      const qs = params.toString();
+      vidEl.src = qs ? `${m.transcode_url}?${qs}` : m.transcode_url;
     } else {
+      vidEl.preload = "auto";
       state.lbTranscodeSeek = 0;
       vidEl.src = m.raw_url;
       if (seekSec > 0) {
@@ -6319,7 +7908,9 @@
       img.className = "lb-edge-thumb";
       img.decoding = "async";
       img.alt = targetDir.name;
-      img.src = thumbLoader.getLoadedUrl(covers[0].thumb_sm) || covers[0].thumb_sm;
+      const mem = thumbLoader.getLoadedUrl(covers[0].thumb_sm);
+      if (mem) img.src = mem;
+      else uiThumbLoader.observe(img, null, covers[0].thumb_sm);
       el.appendChild(img);
     } else {
       const empty = document.createElement("div");
@@ -6648,7 +8239,7 @@
             }
           }
         },
-        { root: $("#reader-scroll"), rootMargin: "420px 0px" }
+        { root: $("#reader-scroll"), rootMargin: "650px 0px" }
       );
     }
     const startIdx = reset ? 0 : stream.children.length;
@@ -6660,7 +8251,8 @@
       item.dataset.idx = String(i);
       if (m.kind === "image") {
         const img = document.createElement("img");
-        img.src = thumbLoader.getLoadedUrl(m.thumb_sm) || m.thumb_sm;
+        const memThumb = thumbLoader.getLoadedUrl(m.thumb_sm);
+        if (memThumb) img.src = memThumb;
         img.dataset.raw = getDisplayUrl(m);
         if (m.width && m.height) img.style.aspectRatio = `${m.width} / ${m.height}`;
         item.appendChild(img);
@@ -6865,40 +8457,48 @@
       toast("已收起全部目录");
     });
 
-    // Resizable folder tree width (drag + dblclick reset + persisted)
-    const treeResizer = $("#tree-resizer");
-    let treeDragging = false;
-    let treeStartX = 0;
-    let treeStartW = 256;
-    treeResizer.addEventListener("pointerdown", (ev) => {
-      if (isMobile()) return;
-      ev.preventDefault();
-      treeDragging = true;
-      treeStartX = ev.clientX;
-      treeStartW = $("#tree-rail").getBoundingClientRect().width || 256;
-      treeResizer.classList.add("dragging");
-      document.body.classList.add("resizing-tree");
-    });
-    window.addEventListener("pointermove", (ev) => {
-      if (!treeDragging) return;
-      const w = Math.round(Math.max(180, Math.min(540, treeStartW + (ev.clientX - treeStartX))));
-      document.documentElement.style.setProperty("--rail-w", `${w}px`);
-    });
-    window.addEventListener("pointerup", () => {
-      if (!treeDragging) return;
-      treeDragging = false;
-      treeResizer.classList.remove("dragging");
-      document.body.classList.remove("resizing-tree");
-      const finalW = clampTreeWidth($("#tree-rail").getBoundingClientRect().width || 256);
-      state.treeWidth = finalW;
-      localStorage.setItem("folio_tree_width", String(finalW));
-      persistUiState();
-    });
-    treeResizer.addEventListener("dblclick", () => {
-      state.treeWidth = 256;
-      document.documentElement.style.setProperty("--rail-w", "256px");
-      localStorage.setItem("folio_tree_width", "256");
-      persistUiState();
+    // Resizable folder tree & album tree width (drag + dblclick reset + persisted)
+    const bindTreeResizer = (resizerEl, railEl) => {
+      if (!resizerEl || !railEl) return;
+      let dragging = false;
+      let startX = 0;
+      let startW = 256;
+      resizerEl.addEventListener("pointerdown", (ev) => {
+        if (isMobile()) return;
+        ev.preventDefault();
+        dragging = true;
+        startX = ev.clientX;
+        startW = railEl.getBoundingClientRect().width || state.treeWidth || 256;
+        resizerEl.classList.add("dragging");
+        document.body.classList.add("resizing-tree");
+      });
+      window.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        const w = Math.round(Math.max(180, Math.min(540, startW + (ev.clientX - startX))));
+        document.documentElement.style.setProperty("--rail-w", `${w}px`);
+      });
+      window.addEventListener("pointerup", () => {
+        if (!dragging) return;
+        dragging = false;
+        resizerEl.classList.remove("dragging");
+        document.body.classList.remove("resizing-tree");
+        const finalW = clampTreeWidth(railEl.getBoundingClientRect().width || state.treeWidth || 256);
+        state.treeWidth = finalW;
+        localStorage.setItem("folio_tree_width", String(finalW));
+        persistUiState();
+      });
+      resizerEl.addEventListener("dblclick", () => {
+        state.treeWidth = 256;
+        document.documentElement.style.setProperty("--rail-w", "256px");
+        localStorage.setItem("folio_tree_width", "256");
+        persistUiState();
+      });
+    };
+    bindTreeResizer($("#tree-resizer"), $("#tree-rail"));
+    bindTreeResizer($("#album-tree-resizer"), $("#album-tree-rail"));
+    $("#album-tree-filter")?.addEventListener("input", (e) => {
+      state.albumTreeFilter = e.target.value || "";
+      renderAlbumTree();
     });
 
     $("#brand-home").addEventListener("click", (ev) => {
@@ -7115,6 +8715,8 @@
     });
     $("#btn-clear-ram-cache")?.addEventListener("click", async () => {
       try {
+        sharedThumbStore.clear();
+        await thumbDiskCache.clear();
         const res = await apiJson("/api/cache/clear-ram", "POST", {});
         if (state.lastHealth) state.lastHealth.cache = res.cache;
         renderSettingsStorage();
@@ -7720,6 +9322,14 @@
     });
 
     $("#picker-confirm").addEventListener("click", async () => {
+      if (pickerState.continuous && pickerState.mode === "gallery") {
+        const curP = pickerState.path;
+        if (!curP || !pickerState.onToggleDir) return;
+        const linkInfo = pickerState.getLinkState ? pickerState.getLinkState(curP) : { state: "none" };
+        if (linkInfo.state === "covered") return;
+        await pickerState.onToggleDir({ path: curP, name: curP.split("/").pop() || curP }, linkInfo.state !== "linked");
+        return;
+      }
       const fn = pickerState.onConfirm;
       const p = pickerState.path;
       closeModal("modal-picker");
@@ -7731,16 +9341,20 @@
       const inp = $("#new-album-inline-name");
       const nm = inp.value.trim();
       if (!nm) return;
-      const res = await apiJson("/api/albums", "POST", {
-        name: nm,
-        ...(albumPickSource.dirPath
-          ? { dir_path: albumPickSource.dirPath, recursive: true }
-          : { media_ids: albumPickSource.mediaIds }),
-      });
+      const payload = { name: nm, recursive: true };
+      if (albumPickSource.mediaIds.length) payload.media_ids = albumPickSource.mediaIds;
+      if (albumPickSource.dirPaths.length) payload.dir_paths = albumPickSource.dirPaths;
+      const dirCnt = albumPickSource.dirPaths.length;
+      const res = await apiJson("/api/albums", "POST", payload);
       inp.value = "";
       closeModal("modal-album-pick");
+      if (state.selectMode) setSelectMode(false);
       const addedCnt = res.added ?? albumPickSource.mediaIds.length;
-      toast(`已创建相册「${res.album.name}」并加入 ${addedCnt} 项`);
+      toast(
+        dirCnt > 0
+          ? `已创建相册「${res.album.name}」并导入 ${dirCnt} 个文件夹（共 ${addedCnt} 项）`
+          : `已创建相册「${res.album.name}」并加入 ${addedCnt} 项`
+      );
       if (state.view === "albums") loadAlbumsView(true);
     });
 
@@ -7755,10 +9369,6 @@
       if (!btn || !card) return;
       const showCard = () => {
         if (btn.disabled || !card.childElementCount) return;
-        const img = card.querySelector("img[data-cover]");
-        if (img && img.dataset.cover && !img.src) {
-          img.src = img.dataset.cover;
-        }
         card.classList.remove("hidden");
       };
       const hideCard = () => card.classList.add("hidden");
@@ -7840,19 +9450,37 @@
     $("#btn-ai-back").addEventListener("click", () => returnFromAiView());
     $("#batch-cancel").addEventListener("click", () => setSelectMode(false));
     $("#batch-select-all").addEventListener("click", () => {
-      state.media.forEach((m) => state.selectedIds.add(m.id));
+      const allDirsSel = state.subdirs.length > 0 && state.subdirs.every((d) => state.selectedDirs.has(d.path));
+      const allMediaSel = state.media.length > 0 && state.media.every((m) => state.selectedIds.has(m.id));
+      const everythingSelected =
+        (state.subdirs.length > 0 || state.media.length > 0) &&
+        (state.subdirs.length === 0 || allDirsSel) &&
+        (state.media.length === 0 || allMediaSel);
+      if (everythingSelected) {
+        state.subdirs.forEach((d) => state.selectedDirs.delete(d.path));
+        state.media.forEach((m) => state.selectedIds.delete(m.id));
+      } else {
+        state.subdirs.forEach((d) => state.selectedDirs.add(d.path));
+        state.media.forEach((m) => state.selectedIds.add(m.id));
+      }
       updateBatchBar();
       rerenderSelectionDecorations();
     });
-    $("#batch-add-album").addEventListener("click", () => openAlbumPicker(Array.from(state.selectedIds)));
+    $("#batch-add-album").addEventListener("click", () =>
+      openAlbumPicker({
+        mediaIds: Array.from(state.selectedIds),
+        dirPaths: Array.from(state.selectedDirs),
+      })
+    );
     $("#batch-remove-album")?.addEventListener("click", async () => {
       if (!state.curAlbumId || !state.selectedIds.size) return;
       const ids = Array.from(state.selectedIds);
       try {
         const res = await apiJson(`/api/albums/${state.curAlbumId}/media`, "DELETE", { media_ids: ids });
+        invalidateAlbumCache();
         setSelectMode(false);
         toast(`已从相册移出 ${res.removed ?? ids.length} 项（硬盘原文件未删除）`);
-        loadAlbumsView(true);
+        loadAlbumsView(true, { forceRefresh: true });
       } catch (e) {
         toast(e.message);
       }
@@ -7928,34 +9556,108 @@
     });
     $("#btn-album-back").addEventListener("click", () => {
       setSelectMode(false);
+      if (state.albumSourceFilter) {
+        exitAlbumSourceFilter();
+        return;
+      }
       state.curAlbumId = null;
+      state.curAlbum = null;
       state.albumSources = [];
       state.albumSourceFilter = null;
+      invalidateAlbumCache({ clearAlbum: true });
       syncUrlHash();
       loadAlbumsView(true);
+      persistUiState();
     });
-    const pickFolderIntoCurAlbum = () => {
+    const getPickerLinkState = (dirPath) => {
+      const norm = (dirPath || "").replace(/\/+$/, "");
+      if (!norm) return { state: "none", source: null, ancestor: "" };
+      const exact = state.albumSources.find((s) => s.kind === "linked" && s.dir_path === norm);
+      if (exact) return { state: "linked", source: exact, ancestor: "" };
+      const anc = state.albumSources.find(
+        (s) => s.kind === "linked" && s.recursive && norm.startsWith(s.dir_path + "/")
+      );
+      if (anc) return { state: "covered", source: anc, ancestor: anc.name || anc.dir_path };
+      return { state: "none", source: null, ancestor: "" };
+    };
+
+    const pickFolderIntoCurAlbum = async () => {
       if (!state.curAlbumId) return;
       const albName = (state.curAlbum && state.curAlbum.name) || "当前相册";
-      openFolderPicker({
-        title: `导入文件夹到相册「${albName}」`,
+      try {
+        const latest = await apiGet(`/api/albums/${state.curAlbumId}/sources`);
+        if (latest.album) state.curAlbum = latest.album;
+        if (Array.isArray(latest.sources)) {
+          state.albumSources = latest.sources;
+          state.albumCache.albumId = Number(state.curAlbumId);
+          state.albumCache.sourcesLoaded = true;
+        }
+      } catch (_) {}
+
+      await openFolderPicker({
+        title: `导入文件夹到相册「${albName}」（可连续勾选）`,
         startPath: state.path || "",
         showWritable: false,
         mode: "gallery",
-        onConfirm: async (chosenPath) => {
+        continuous: true,
+        getLinkState: getPickerLinkState,
+        getStatusText: () => {
+          const linkedCnt = state.albumSources.filter((s) => s.kind === "linked").length;
+          const totalItems = state.curAlbum ? state.curAlbum.item_count : 0;
+          return `已关联 ${linkedCnt} 个来源 · 相册共 ${totalItems} 项`;
+        },
+        onToggleDir: async (dirObj, shouldAdd) => {
+          const dp = dirObj.path;
+          if (!dp || pickerState.busyPaths.has(dp)) return;
+          pickerState.busyPaths.add(dp);
+          renderGalleryPickerList();
+          updatePickerContinuousUI();
           try {
-            const res = await apiJson(`/api/albums/${state.curAlbumId}/media`, "POST", {
-              dir_path: chosenPath,
-              recursive: true,
-            });
-            toast(
-              res.added > 0
-                ? `已虚拟导入 ${res.added} 项到「${albName}」（不占额外空间）`
-                : `该文件夹内容已全部在「${albName}」中`
-            );
-            await loadAlbumsView(true);
+            if (shouldAdd) {
+              const res = await apiJson(`/api/albums/${state.curAlbumId}/media`, "POST", {
+                dir_path: dp,
+                recursive: true,
+              });
+              if (res.album) state.curAlbum = res.album;
+              if (Array.isArray(res.sources)) state.albumSources = res.sources;
+              pickerState.sessionAdded += Number(res.added || 0);
+              toast(
+                res.added > 0
+                  ? `已加入「${dirObj.name}」（+${res.added} 项）`
+                  : `已关联「${dirObj.name}」`
+              );
+            } else {
+              const link = getPickerLinkState(dp);
+              const payload = (link.source && link.source.source_id != null)
+                ? { source_id: link.source.source_id, remove_media: true }
+                : { dir_path: dp, recursive: true, remove_media: true };
+              const res = await apiJson(`/api/albums/${state.curAlbumId}/sources`, "DELETE", payload);
+              if (res.album) state.curAlbum = res.album;
+              if (Array.isArray(res.sources)) state.albumSources = res.sources;
+              pickerState.sessionRemoved += Number(res.removed_media || 0);
+              toast(`已取消关联「${dirObj.name}」（移出 ${res.removed_media ?? 0} 项）`);
+            }
+            // Refresh underlying modals & album grid immediately while keeping picker open (preserve state.albumSources!)
+            state.albumCache.albumId = Number(state.curAlbumId);
+            state.albumCache.sourcesLoaded = true;
+            state.albumCache.allPhotos = null;
+            state.albumCache.bySource.clear();
+            renderAlbumSourcesBar();
+            renderAlbumTree();
+            if ($("#modal-album-sources") && !$("#modal-album-sources").classList.contains("hidden")) {
+              renderAlbumSourcesModal();
+            }
+            if (state.albumViewMode === "sources" && !state.albumSourceFilter) {
+              renderAlbumViewFromState();
+            } else {
+              loadAlbumsView(true).catch(() => {});
+            }
           } catch (e) {
             toast(e.message);
+          } finally {
+            pickerState.busyPaths.delete(dp);
+            renderGalleryPickerList();
+            updatePickerContinuousUI();
           }
         },
       });
@@ -7963,14 +9665,82 @@
     $("#btn-album-add-dir")?.addEventListener("click", pickFolderIntoCurAlbum);
     $("#btn-album-sources")?.addEventListener("click", () => openAlbumSourcesModal());
     $("#btn-album-sources-add")?.addEventListener("click", pickFolderIntoCurAlbum);
+    $("#album-sources-search")?.addEventListener("input", (e) => {
+      state.albumSourceModalState.query = e.target.value || "";
+      renderAlbumSourcesModal();
+    });
+    $("#album-sources-sort")?.addEventListener("change", (e) => {
+      state.albumSourceModalState.sort = e.target.value || "grouped";
+      renderAlbumSourcesModal();
+    });
+    $$("#album-sources-filter-tabs .album-src-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.albumSourceModalState.tab = btn.dataset.srctab || "all";
+        renderAlbumSourcesModal();
+      });
+    });
+    $("#btn-album-sources-sel-all")?.addEventListener("click", () => {
+      const filtered = _getFilteredModalSources();
+      const ms = state.albumSourceModalState;
+      const allSel = filtered.length > 0 && filtered.every((s) => ms.selectedKeys.has(_albumSourceKey(s)));
+      if (allSel) {
+        filtered.forEach((s) => ms.selectedKeys.delete(_albumSourceKey(s)));
+      } else {
+        filtered.forEach((s) => ms.selectedKeys.add(_albumSourceKey(s)));
+      }
+      renderAlbumSourcesModal();
+    });
+    $("#btn-album-sources-batch-rm")?.addEventListener("click", () => {
+      if (!state.curAlbumId) return;
+      const ms = state.albumSourceModalState;
+      const targets = state.albumSources.filter((s) => ms.selectedKeys.has(_albumSourceKey(s)));
+      if (!targets.length) return;
+      const totalItems = targets.reduce((acc, s) => acc + (s.album_count || 0), 0);
+      showTrashConfirm(
+        `确定将选中的 ${targets.length} 个来源目录（约 ${totalItems} 项）从当前相册批量移出吗？硬盘原文件不会被删除。`,
+        async () => {
+          try {
+            const items = targets.map((s) => (
+              s.source_id != null
+                ? { source_id: s.source_id }
+                : { dir_path: s.dir_path, recursive: false }
+            ));
+            const r = await apiJson(`/api/albums/${state.curAlbumId}/sources`, "DELETE", {
+              items,
+              remove_media: true,
+            });
+            ms.selectedKeys.clear();
+            invalidateAlbumCache();
+            if (r.album) state.curAlbum = r.album;
+            if (Array.isArray(r.sources)) state.albumSources = r.sources;
+            toast(`已批量移出 ${r.removed_sources ?? targets.length} 个来源（移除 ${r.removed_media ?? 0} 项，硬盘原文件未删除）`);
+            await loadAlbumsView(true, { forceRefresh: true });
+            renderAlbumSourcesModal();
+          } catch (e) {
+            toast(e.message);
+          }
+        },
+        { title: "批量移出相册来源", okLabel: "批量移出" }
+      );
+    });
+    $("#album-sources-grid-search")?.addEventListener("input", (e) => {
+      state.albumSourceGridState.query = e.target.value || "";
+      if (state.view === "albums" && state.albumViewMode === "sources") renderAlbumSourcesGrid();
+    });
+    $("#album-sources-grid-sort")?.addEventListener("change", (e) => {
+      state.albumSourceGridState.sort = e.target.value || "name";
+      renderAlbumTree();
+      if (state.view === "albums" && state.albumViewMode === "sources") renderAlbumSourcesGrid();
+    });
     $("#btn-album-sources-sync-all")?.addEventListener("click", async (ev) => {
       if (!state.curAlbumId) return;
       const btn = ev.currentTarget;
       btn.disabled = true;
       try {
         const r = await apiJson(`/api/albums/${state.curAlbumId}/sources/sync`, "POST", {});
+        invalidateAlbumCache();
         toast(r.added > 0 ? `已全部同步，新增 ${r.added} 项` : "已全部同步，暂无新增项目");
-        await loadAlbumsView(true);
+        await loadAlbumsView(true, { forceRefresh: true });
         renderAlbumSourcesModal();
       } catch (e) {
         toast(e.message);
@@ -7987,7 +9757,7 @@
       btn.classList.add("btn-scanning");
       const t0 = performance.now();
       try {
-        await Promise.all([loadAlbumsView(true), refreshHealth()]);
+        await Promise.all([loadAlbumsView(true, { forceRefresh: true }), refreshHealth()]);
         const remain = 220 - (performance.now() - t0);
         if (remain > 0) await new Promise((r) => setTimeout(r, remain));
         toast("已刷新当前列表");
@@ -8005,7 +9775,8 @@
       if (!state.curAlbum) return;
       showPrompt("重命名相册", state.curAlbum.name, async (name) => {
         await apiJson(`/api/albums/${state.curAlbumId}`, "PATCH", { name });
-        loadAlbumsView(true);
+        invalidateAlbumCache();
+        loadAlbumsView(true, { forceRefresh: true });
       });
     });
     $("#btn-album-delete").addEventListener("click", () => {
@@ -8015,10 +9786,13 @@
         async () => {
           await apiJson(`/api/albums/${state.curAlbumId}`, "DELETE");
           state.curAlbumId = null;
+          state.curAlbum = null;
           state.albumSources = [];
           state.albumSourceFilter = null;
+          invalidateAlbumCache({ clearAlbum: true });
           syncUrlHash();
           loadAlbumsView(true);
+          persistUiState();
         },
         { title: "删除自定义相册", okLabel: "删除相册" }
       );
@@ -8240,9 +10014,12 @@
       const m = state.media[state.lbIndex];
       $("#lb-overflow-menu").classList.add("hidden");
       if (!m) return;
+      thumbLoader.invalidate(m.id);
       await apiJson(`/api/thumb/${m.id}/refresh`, "POST");
       const v = `?size=sm&v=${Date.now()}`;
       m.thumb_sm = `/api/thumb/${m.id}${v}`;
+      const gridImg = document.querySelector(`#media-grid .media-card[data-media-id="${m.id}"] img.media-thumb`);
+      if (gridImg) gridImg.src = m.thumb_sm;
       toast("缩略图缓存已刷新");
     });
     $("#menu-transcode").addEventListener("click", () => {
@@ -8250,7 +10027,16 @@
       $("#lb-overflow-menu").classList.add("hidden");
       if (!m || m.kind !== "video") return;
       state.lbTranscode = !state.lbTranscode;
+      state.lbTranscodeMode = "auto";
       loadLightboxVideo(m);
+    });
+    $("#menu-copy-video-url")?.addEventListener("click", async () => {
+      const m = state.media[state.lbIndex];
+      $("#lb-overflow-menu").classList.add("hidden");
+      if (!m || m.kind !== "video" || !m.raw_url) return;
+      const absUrl = new URL(m.raw_url, window.location.origin).href;
+      const ok = await copyTextToClipboard(absUrl);
+      toast(ok ? "已复制视频直链，可直接粘贴到 PotPlayer / MPV 播放" : `视频直链：${absUrl}`);
     });
     $("#menu-fit-toggle")?.addEventListener("click", () => {
       $("#lb-overflow-menu").classList.add("hidden");
@@ -8380,10 +10166,19 @@
     vidEl.addEventListener("volumechange", () => updateVideoPlayerUi(state.media[state.lbIndex]));
     vidEl.addEventListener("error", () => {
       const m = state.media[state.lbIndex];
-      if (m && m.kind === "video" && !state.lbTranscode) {
+      if (!m || m.kind !== "video") return;
+      const curPos = state.lbTranscode
+        ? (state.lbTranscodeSeek || 0) + (vidEl.currentTime || 0)
+        : (vidEl.currentTime || 0);
+      if (!state.lbTranscode) {
         state.lbTranscode = true;
+        state.lbTranscodeMode = "auto";
         toast("原画编码不受当前浏览器直接解码，自动切换兼容转码…");
-        loadLightboxVideo(m, 0, state.vpHasStarted);
+        loadLightboxVideo(m, curPos, state.vpHasStarted);
+      } else if (state.lbTranscodeMode !== "encode") {
+        state.lbTranscodeMode = "encode";
+        toast("直通封装失败，切换完整兼容重编码…");
+        loadLightboxVideo(m, curPos, state.vpHasStarted);
       }
     });
     vidEl.addEventListener("ended", () => {
@@ -8409,13 +10204,16 @@
       $("#vp-thumb").style.left = `${ratio * 100}%`;
       $("#vp-time").textContent = `${fmtDuration(target)} / ${fmtDuration(dur)}`;
       if (!state.lbTranscode) {
-        vidEl.currentTime = target;
+        if (commit || isTimeBuffered(vidEl, target)) {
+          vidEl.currentTime = target;
+        }
       } else if (commit && m) {
-        loadLightboxVideo(m, target);
+        loadLightboxVideo(m, target, !vidEl.paused || state.vpHasStarted);
       }
     };
     pWrap.addEventListener("pointerdown", (ev) => {
       scrubbing = true;
+      state.vpScrubbing = true;
       pWrap.classList.add("dragging");
       seekByRatio(calcRatio(ev.clientX), false);
     });
@@ -8439,6 +10237,7 @@
     window.addEventListener("pointerup", (ev) => {
       if (!scrubbing) return;
       scrubbing = false;
+      state.vpScrubbing = false;
       pWrap.classList.remove("dragging");
       hoverTip.classList.add("hidden");
       seekByRatio(calcRatio(ev.clientX), true);
@@ -8729,13 +10528,20 @@
           $("#global-search").blur();
           return;
         }
-        // 9. Single album -> albums grid; single smart category -> smart grid
+        // 9. Filtered album source -> album root; single album -> albums grid; single smart category -> smart grid
         if (state.view === "albums" && state.curAlbumId) {
+          if (state.albumSourceFilter) {
+            exitAlbumSourceFilter();
+            return;
+          }
           state.curAlbumId = null;
+          state.curAlbum = null;
           state.albumSources = [];
           state.albumSourceFilter = null;
+          invalidateAlbumCache({ clearAlbum: true });
           syncUrlHash();
           loadAlbumsView(true);
+          persistUiState();
           return;
         }
         if (state.view === "people" && state.curPersonId) {
@@ -8862,6 +10668,37 @@
           $("#lb-trash-btn").click();
         }
       } else if (!state.readerOpen && $("#settings-overlay").classList.contains("hidden")) {
+        const modalOpen = ["modal-prompt", "modal-confirm", "modal-picker", "modal-album-pick", "modal-album-sources"]
+          .some((mid) => !$(`#${mid}`)?.classList.contains("hidden"));
+        if (!modalOpen && (ev.key === "Backspace" || (ev.altKey && ev.key === "ArrowUp"))) {
+          if (state.view === "albums" && state.curAlbumId && state.albumSourceFilter) {
+            ev.preventDefault();
+            exitAlbumSourceFilter();
+            return;
+          }
+          if (state.view === "browse" && state.path) {
+            ev.preventDefault();
+            openFolder((state.curDir && state.curDir.parent_path) || "");
+            return;
+          }
+        }
+        if (!modalOpen && state.view === "albums" && state.curAlbumId && state.albumSourceFilter) {
+          if ((ev.key === "[" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) || (ev.altKey && ev.key === "ArrowLeft")) {
+            const nb = _getAlbumSourceNeighbors();
+            if (nb.prev) {
+              ev.preventDefault();
+              selectAlbumSource(nb.prev);
+              return;
+            }
+          } else if ((ev.key === "]" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) || (ev.altKey && ev.key === "ArrowRight")) {
+            const nb = _getAlbumSourceNeighbors();
+            if (nb.next) {
+              ev.preventDefault();
+              selectAlbumSource(nb.next);
+              return;
+            }
+          }
+        }
         if (ev.key === "Enter" && state.locatedMediaId) {
           const idx = state.media.findIndex((x) => x.id === state.locatedMediaId);
           if (idx >= 0) {

@@ -6,7 +6,7 @@
   <title>Folio</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=0.0.1" />
   <link rel="shortcut icon" href="/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.0.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.0.3" />
   <script>
     (function () {
       try {
@@ -202,6 +202,23 @@
           <div class="tree-resizer" id="tree-resizer" title="左右拖动调整目录树宽度（双击恢复默认）"></div>
         </aside>
 
+        <!-- ALBUM DIRECTORY TREE (ONLY IN 'albums' DIRECTORY MODE) -->
+        <aside class="tree-rail hidden" id="album-tree-rail" aria-label="相册目录树">
+          <div class="tree-rail-inner">
+            <div class="tree-rail-head">
+              <span class="rail-title">相册目录</span>
+              <div class="tree-rail-head-right">
+                <span class="rail-stats mono" id="album-tree-count">--</span>
+              </div>
+            </div>
+            <div class="tree-filter-wrap">
+              <input type="search" id="album-tree-filter" class="tree-filter-input" placeholder="筛选本相册来源目录…" autocomplete="off" />
+            </div>
+            <div class="tree-scroll" id="album-tree-root"></div>
+          </div>
+          <div class="tree-resizer" id="album-tree-resizer" title="左右拖动调整目录树宽度（双击恢复默认）"></div>
+        </aside>
+
         <div class="stage-wrap">
           <!-- STICKY FOLDER BREADCRUMB BAR (ONLY IN 'browse' VIEW) -->
           <div class="folder-nav-bar" id="folder-nav-bar">
@@ -374,6 +391,14 @@
 
             <section class="album-sources-bar hidden" id="album-sources-bar" aria-label="相册来源文件夹"></section>
 
+            <div class="album-sources-grid-bar hidden" id="album-sources-grid-bar">
+              <input type="search" class="input-sm album-sources-grid-search" id="album-sources-grid-search" placeholder="搜索来源目录名或路径…" autocomplete="off" />
+              <select class="select-sm" id="album-sources-grid-sort" aria-label="来源排序">
+                <option value="name">按名称</option>
+                <option value="count">按作品数降序</option>
+              </select>
+            </div>
+
             <div class="preview-stage" id="preview-stage">
               <!-- SUB-DIRECTORIES / ALBUMS COVER WALL -->
               <section class="gallery-section hidden" id="dirs-section">
@@ -521,6 +546,7 @@
                   <div class="menu-sep"></div>
                   <button class="menu-item" id="menu-refresh-thumb" type="button"><span data-icon="refresh-cw" data-size="15"></span><span>刷新缩略图</span></button>
                   <button class="menu-item hidden" id="menu-transcode" type="button"><span data-icon="sliders-horizontal" data-size="15"></span><span>切换兼容转码</span></button>
+                  <button class="menu-item hidden" id="menu-copy-video-url" type="button"><span data-icon="copy" data-size="15"></span><span>复制视频直链 (PotPlayer / MPV)</span></button>
                   <button class="menu-item" id="menu-fit-toggle" type="button"><span data-icon="maximize-2" data-size="15"></span><span id="menu-fit-lbl">切换 1:1 原始像素</span></button>
                   <button class="menu-item" id="menu-bg-toggle" type="button"><span data-icon="sun" data-size="15"></span><span>切换画纸浅底 / 纯黑</span></button>
                   <button class="menu-item" id="menu-similar" type="button"><span data-icon="scan-search" data-size="15"></span><span>搜索相似照片</span></button>
@@ -1364,13 +1390,36 @@
             <button class="btn btn-xs btn-primary" id="btn-album-sources-add" type="button"><span data-icon="folder-plus" data-size="13"></span><span>导入文件夹</span></button>
           </div>
         </div>
+        <div class="album-sources-controls" id="album-sources-controls">
+          <input type="search" class="input-sm album-sources-search" id="album-sources-search" placeholder="搜索来源目录名或路径…" autocomplete="off" />
+          <div class="album-sources-filter-tabs" id="album-sources-filter-tabs">
+            <button class="album-src-tab active" data-srctab="all" type="button">全部</button>
+            <button class="album-src-tab" data-srctab="new" type="button">有新增</button>
+            <button class="album-src-tab" data-srctab="linked" type="button">已关联</button>
+            <button class="album-src-tab" data-srctab="derived" type="button">零散</button>
+            <button class="album-src-tab" data-srctab="missing" type="button">失效</button>
+          </div>
+          <select class="select-sm album-sources-sort" id="album-sources-sort" aria-label="排序方式">
+            <option value="grouped">按上级分组</option>
+            <option value="name">按名称</option>
+            <option value="count">按数量</option>
+            <option value="recent">按最新</option>
+          </select>
+        </div>
+        <div class="album-sources-batch-bar hidden" id="album-sources-batch-bar">
+          <span class="mono" id="album-sources-sel-cnt">已选 0 个</span>
+          <div class="album-sources-batch-acts">
+            <button class="btn btn-xs" id="btn-album-sources-sel-all" type="button">全选筛选结果</button>
+            <button class="btn btn-xs btn-danger-soft" id="btn-album-sources-batch-rm" type="button">批量移出相册</button>
+          </div>
+        </div>
         <div class="album-sources-list" id="album-sources-list"></div>
       </div>
     </div>
   </div>
 
   <!-- MODAL: GRAPHICAL FOLDER PICKER -->
-  <div class="modal-backdrop hidden" id="modal-picker">
+  <div class="modal-backdrop modal-layer-top hidden" id="modal-picker">
     <div class="modal modal-md" id="picker-dialog">
       <div class="modal-head">
         <h3 id="picker-title">选择目录</h3>
@@ -1379,18 +1428,21 @@
       <div class="modal-body">
         <div class="picker-bar">
           <button class="btn btn-xs" id="picker-up" type="button"><span data-icon="corner-left-up" data-size="13"></span><span>上级</span></button>
-          <span class="picker-cur mono" id="picker-cur">/</span>
+          <div class="picker-cur mono" id="picker-cur">/</div>
         </div>
-        <input type="search" class="input-sm picker-filter hidden" id="picker-filter" placeholder="筛选当前层目录…" autocomplete="off" />
+        <input type="search" class="input-sm picker-filter hidden" id="picker-filter" placeholder="筛选当前层目录名…" autocomplete="off" />
         <div class="picker-list" id="picker-list"></div>
         <label class="chk-inline hidden" id="picker-writable-wrap">
           <input type="checkbox" id="picker-writable" checked />
           <span>允许在该图库中执行文件管理（改名 / 移动 / 移入回收站）</span>
         </label>
       </div>
-      <div class="modal-foot">
-        <button class="btn" data-close="modal-picker" type="button">取消</button>
-        <button class="btn btn-primary" id="picker-confirm" type="button">确定选择当前目录</button>
+      <div class="modal-foot picker-foot">
+        <span class="picker-foot-status mono hidden" id="picker-status"></span>
+        <div class="picker-foot-btns">
+          <button class="btn" id="picker-close-btn" data-close="modal-picker" type="button">取消</button>
+          <button class="btn btn-primary" id="picker-confirm" type="button">确定选择当前目录</button>
+        </div>
       </div>
     </div>
   </div>
@@ -1413,7 +1465,7 @@
   </div>
 
   <!-- MODAL: CONFIRM TRASH -->
-  <div class="modal-backdrop hidden" id="modal-confirm">
+  <div class="modal-backdrop modal-layer-confirm hidden" id="modal-confirm">
     <div class="modal modal-confirm">
       <div class="confirm-head">
         <span class="confirm-icon"><span data-icon="alert-circle" data-size="18"></span></span>
@@ -1523,6 +1575,6 @@
 
   <div class="toast-stack" id="toast-stack"></div>
   <script src="/static/icons.js?v=0.0.1"></script>
-  <script src="/static/app.js?v=0.0.1"></script>
+  <script src="/static/app.js?v=0.0.6"></script>
 </body>
 </html>

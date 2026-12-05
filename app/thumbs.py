@@ -8,6 +8,7 @@ import io
 import json
 import mimetypes
 import os
+import struct
 import subprocess
 import threading
 import time
@@ -30,6 +31,45 @@ SIZE_TIERS = {
     "md": (900, 82),
     "lg": (2048, 82),
 }
+
+VIDEO_HEAD_CACHE_BYTES = 1 * 1024 * 1024
+VIDEO_TAIL_FALLBACK_BYTES = 2 * 1024 * 1024
+VIDEO_MOOV_MAX_CACHE_BYTES = 6 * 1024 * 1024
+VIDEO_FULL_CACHE_MAX_BYTES = 4 * 1024 * 1024
+MP4_BOX_EXTS = {".mp4", ".mov", ".m4v"}
+
+
+def locate_mp4_moov_box(abs_path: str) -> tuple[int, int] | None:
+    """Locate the top-level ISO BMFF 'moov' atom (offset, size) for instant MP4/MOV seek."""
+    try:
+        file_size = os.path.getsize(abs_path)
+        if file_size < 16:
+            return None
+        pos = 0
+        with open(abs_path, "rb") as f:
+            for _ in range(64):
+                if pos + 8 > file_size:
+                    break
+                f.seek(pos)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                box_sz, box_type = struct.unpack(">I4s", hdr)
+                if box_sz == 1:
+                    ext_hdr = f.read(8)
+                    if len(ext_hdr) < 8:
+                        break
+                    box_sz = struct.unpack(">Q", ext_hdr)[0]
+                elif box_sz == 0:
+                    box_sz = file_size - pos
+                if box_sz < 8 or pos + box_sz > file_size:
+                    break
+                if box_type == b"moov":
+                    return int(pos), int(min(box_sz, file_size - pos))
+                pos += box_sz
+    except OSError:
+        return None
+    return None
 
 
 def make_cache_key(rel_path: str, mtime: float, size: int) -> str:
@@ -284,7 +324,7 @@ class ThumbEngine:
         os.makedirs(self.thumbs_dir, exist_ok=True)
         os.makedirs(self.previews_dir, exist_ok=True)
 
-        self.fg_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="folio-fg")
+        self.fg_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="folio-fg")
         self.bg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="folio-bg")
         self.prefetch_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="folio-prefetch")
         self._fg_lock = threading.Lock()
@@ -318,6 +358,10 @@ class ThumbEngine:
         self.ram_cache = RamLruCache(self._ram_cache_mb * 1024 * 1024)
         self._prefetch_lock = threading.Lock()
         self._prefetch_seen: deque[str] = deque(maxlen=256)
+        self._video_slice_lock = threading.Lock()
+        self._video_hot_index: OrderedDict[str, list[tuple[int, int, str]]] = OrderedDict()
+        self._vprobe_lock = threading.Lock()
+        self._vprobe_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._prio_lock = threading.Lock()
         self._priority_ids: deque[int] = deque(maxlen=2000)
         self._stop_event = threading.Event()
@@ -808,6 +852,155 @@ class ThumbEngine:
             if foreground:
                 self._exit_fg()
 
+    def probe_video_streams(self, media_row: dict[str, Any], abs_path: str) -> dict[str, Any]:
+        """Cached ffprobe summary for video/audio codecs & pixel format to drive remux-first playback."""
+        key = make_cache_key(media_row["rel_path"], float(media_row["mtime"]), int(media_row["size"]))
+        with self._vprobe_lock:
+            cached = self._vprobe_cache.get(key)
+            if cached is not None:
+                self._vprobe_cache.move_to_end(key, last=True)
+                return dict(cached)
+
+        data = ffprobe_full(abs_path, timeout=6.0)
+        streams = data.get("streams") or []
+        vstream = next((s for s in streams if s.get("codec_type") == "video"), None) or {}
+        astream = next((s for s in streams if s.get("codec_type") == "audio"), None) or {}
+        fmt = data.get("format") or {}
+
+        v_codec = str(vstream.get("codec_name") or "").lower()
+        v_pix_fmt = str(vstream.get("pix_fmt") or "").lower()
+        a_codec = str(astream.get("codec_name") or "").lower()
+        w = int(vstream["width"]) if vstream.get("width") else None
+        h = int(vstream["height"]) if vstream.get("height") else None
+        dur_raw = fmt.get("duration")
+        dur = round(float(dur_raw), 2) if dur_raw is not None else None
+
+        res = {
+            "v_codec": v_codec,
+            "v_pix_fmt": v_pix_fmt,
+            "a_codec": a_codec,
+            "width": w,
+            "height": h,
+            "duration": dur,
+        }
+        if (
+            (media_row.get("width") is None or media_row.get("height") is None or media_row.get("duration") is None or not media_row.get("codec"))
+            and any(v is not None for v in (w, h, dur, v_codec or None))
+        ):
+            try:
+                self.db.update_media_probe(int(media_row["id"]), w, h, dur, v_codec or None)
+            except Exception:
+                pass
+
+        with self._vprobe_lock:
+            self._vprobe_cache[key] = dict(res)
+            self._vprobe_cache.move_to_end(key, last=True)
+            while len(self._vprobe_cache) > 512:
+                self._vprobe_cache.popitem(last=False)
+        return res
+
+    def prefetch_video_hot_slices(self, media_row: dict[str, Any]) -> bool:
+        """Warm video head + MP4/MOV moov atom (or tail fallback) into RAM LRU for instant startup."""
+        if media_row.get("kind") != "video":
+            return False
+        ram_limit = int(self.ram_cache.stats().get("ram_limit_bytes") or 0)
+        if ram_limit <= 0:
+            return False
+        try:
+            abs_path = assert_within_allowed_roots(
+                media_row["rel_path"],
+                allowed_roots=self.allowed_roots or app_config.ALLOWED_ROOTS,
+            )
+        except ValueError:
+            return False
+        if not os.path.isfile(abs_path):
+            return False
+        try:
+            file_size = os.path.getsize(abs_path)
+        except OSError:
+            return False
+        if file_size <= 0:
+            return False
+
+        slice_cap = min(VIDEO_MOOV_MAX_CACHE_BYTES, max(1, ram_limit // 8))
+        key = make_cache_key(media_row["rel_path"], float(media_row["mtime"]), int(media_row["size"]))
+        ext = (media_row.get("ext") or "").lower()
+
+        wanted: list[tuple[int, int]] = []
+        if file_size <= min(VIDEO_FULL_CACHE_MAX_BYTES, slice_cap):
+            wanted.append((0, file_size - 1))
+        else:
+            head_end = min(file_size, VIDEO_HEAD_CACHE_BYTES) - 1
+            wanted.append((0, head_end))
+            moov_loc = locate_mp4_moov_box(abs_path) if ext in MP4_BOX_EXTS else None
+            if moov_loc is not None:
+                moov_off, moov_sz = moov_loc
+                if moov_off + moov_sz > VIDEO_HEAD_CACHE_BYTES:
+                    if moov_sz <= slice_cap:
+                        wanted.append((moov_off, min(file_size - 1, moov_off + moov_sz - 1)))
+                    else:
+                        tail_sz = min(VIDEO_TAIL_FALLBACK_BYTES, slice_cap)
+                        tail_start = max(head_end + 1, file_size - tail_sz)
+                        if tail_start < file_size:
+                            wanted.append((tail_start, file_size - 1))
+            else:
+                tail_sz = min(VIDEO_TAIL_FALLBACK_BYTES, slice_cap)
+                tail_start = max(head_end + 1, file_size - tail_sz)
+                if tail_start < file_size:
+                    wanted.append((tail_start, file_size - 1))
+
+        recorded: list[tuple[int, int, str]] = []
+        try:
+            with open(abs_path, "rb") as f:
+                for s, e in wanted:
+                    rkey = f"vslice:{key}:{s}:{e}"
+                    if self.ram_cache.get(rkey) is not None:
+                        recorded.append((s, e, rkey))
+                        continue
+                    need = e - s + 1
+                    f.seek(s)
+                    chunk = f.read(need)
+                    if chunk and self.ram_cache.put(rkey, chunk, "application/octet-stream"):
+                        recorded.append((s, s + len(chunk) - 1, rkey))
+        except OSError:
+            pass
+
+        if not recorded:
+            return False
+
+        with self._video_slice_lock:
+            self._video_hot_index[key] = recorded
+            self._video_hot_index.move_to_end(key, last=True)
+            while len(self._video_hot_index) > 96:
+                self._video_hot_index.popitem(last=False)
+        return True
+
+    def get_video_hot_range(self, media_row: dict[str, Any], start: int, end: int) -> tuple[bytes | None, bool]:
+        """Return (bytes, is_full_match) if Range [start, end] is fully or prefix-covered in RAM."""
+        if media_row.get("kind") != "video" or start > end or start < 0:
+            return None, False
+        key = make_cache_key(media_row["rel_path"], float(media_row["mtime"]), int(media_row["size"]))
+        with self._video_slice_lock:
+            slices = list(self._video_hot_index.get(key) or ())
+            if slices:
+                self._video_hot_index.move_to_end(key, last=True)
+        if not slices:
+            return None, False
+
+        for s, e, rkey in slices:
+            if s <= start and end <= e:
+                hit = self.ram_cache.get(rkey)
+                if hit is not None:
+                    return hit[0][start - s : end - s + 1], True
+
+        for s, e, rkey in slices:
+            if s <= start <= e and end > e:
+                hit = self.ram_cache.get(rkey)
+                if hit is not None:
+                    return hit[0][start - s :], False
+
+        return None, False
+
     def prefetch_media_ids(self, media_ids: list[int], mode: str = "auto") -> int:
         if not media_ids:
             return 0
@@ -819,24 +1012,60 @@ class ThumbEngine:
                 continue
             if mid not in uniq_ids:
                 uniq_ids.append(mid)
-            if len(uniq_ids) >= 6:
+            if len(uniq_ids) >= 8:
                 break
         if not uniq_ids:
             return 0
 
         scheduled = 0
+        video_scheduled = 0
         raw_lim = self.get_raw_direct_bytes()
         rows = self.db.get_media_by_ids(uniq_ids)
         for mid in uniq_ids:
             row = rows.get(mid)
-            if not row or row["kind"] != "image":
+            if not row:
                 continue
+            kind = row.get("kind")
             size = int(row.get("size") or 0)
+            key = make_cache_key(row["rel_path"], float(row["mtime"]), size)
+
+            if kind == "video":
+                if video_scheduled >= 2:
+                    continue
+                vkey = f"vhot:{key}"
+                with self._video_slice_lock:
+                    has_slices = key in self._video_hot_index
+                if has_slices:
+                    continue
+                with self._prefetch_lock:
+                    if vkey in self._prefetch_seen:
+                        continue
+                    self._prefetch_seen.append(vkey)
+                scheduled += 1
+                video_scheduled += 1
+
+                def _vjob(r: dict[str, Any] = row) -> None:
+                    for _ in range(10):
+                        if self._stop_event.is_set():
+                            return
+                        with self._fg_lock:
+                            busy = self._fg_active > 0
+                        if not busy:
+                            break
+                        time.sleep(0.10)
+                    if self._stop_event.is_set():
+                        return
+                    self.prefetch_video_hot_slices(r)
+
+                self.prefetch_pool.submit(_vjob)
+                continue
+
+            if kind != "image":
+                continue
             ext = (row.get("ext") or "").lower()
             use_raw = (mode == "raw" or (mode == "auto" and size <= raw_lim)) and (ext not in BROWSER_INCOMPATIBLE_IMAGE_EXTS)
             if use_raw and size > min(20 * 1024 * 1024, max(raw_lim, 8 * 1024 * 1024)):
                 continue
-            key = make_cache_key(row["rel_path"], float(row["mtime"]), size)
             rkey = f"{'raw' if use_raw else 'lg'}:{key}"
             if self.ram_cache.get(rkey) is not None:
                 continue
@@ -865,19 +1094,68 @@ class ThumbEngine:
             self.prefetch_pool.submit(_job)
         return scheduled
 
+    def get_cached_thumb_path(self, media_row: dict[str, Any], size_tier: str = "sm") -> str | None:
+        tier = size_tier if size_tier in ("sm", "md") else "sm"
+        key = make_cache_key(media_row["rel_path"], float(media_row["mtime"]), int(media_row["size"]))
+        out_path = self.thumb_path(key, tier)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+            return out_path
+        return None
+
+    def get_or_create_thumb_bytes(
+        self,
+        media_row: dict[str, Any],
+        size_tier: str = "sm",
+        foreground: bool = True,
+    ) -> tuple[bytes | None, str, bool]:
+        """Return (bytes, mime_or_broken, is_cache_hit) for streaming batch thumbnails."""
+        tier = size_tier if size_tier in ("sm", "md") else "sm"
+        cached_path = self.get_cached_thumb_path(media_row, tier)
+        if cached_path:
+            try:
+                with open(cached_path, "rb") as f:
+                    data = f.read()
+                if data:
+                    return data, "image/webp", True
+            except OSError:
+                pass
+        out_path, status, mem_data = self._get_or_create_thumb_core(media_row, size_tier=tier, foreground=foreground)
+        if status == "broken" or not out_path:
+            return None, "broken", False
+        if mem_data:
+            return mem_data, "image/webp", False
+        try:
+            with open(out_path, "rb") as f:
+                data = f.read()
+            if not data:
+                return None, "broken", False
+            mime = status if status in ("image/webp", "image/jpeg") else "image/webp"
+            return data, mime, False
+        except OSError:
+            return None, "broken", False
+
     def get_or_create_thumb(
         self,
         media_row: dict[str, Any],
         size_tier: str = "sm",
         foreground: bool = True,
     ) -> tuple[str | None, str]:
+        out_path, status, _ = self._get_or_create_thumb_core(media_row, size_tier=size_tier, foreground=foreground)
+        return out_path, status
+
+    def _get_or_create_thumb_core(
+        self,
+        media_row: dict[str, Any],
+        size_tier: str = "sm",
+        foreground: bool = True,
+    ) -> tuple[str | None, str, bytes | None]:
         tier = size_tier if size_tier in SIZE_TIERS else "sm"
         target_w, quality = SIZE_TIERS[tier]
         key = make_cache_key(media_row["rel_path"], float(media_row["mtime"]), int(media_row["size"]))
         out_path = self.thumb_path(key, tier)
 
         if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-            return out_path, "image/webp"
+            return out_path, "image/webp", None
 
         if foreground:
             self._enter_fg()
@@ -885,7 +1163,7 @@ class ThumbEngine:
         try:
             with lock:
                 if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-                    return out_path, "image/webp"
+                    return out_path, "image/webp", None
 
                 try:
                     abs_path = assert_within_allowed_roots(
@@ -893,16 +1171,18 @@ class ThumbEngine:
                         allowed_roots=self.allowed_roots or app_config.ALLOWED_ROOTS,
                     )
                 except ValueError:
-                    return None, "broken"
+                    return None, "broken", None
                 if not os.path.isfile(abs_path):
-                    return None, "broken"
+                    return None, "broken", None
 
                 os.makedirs(os.path.dirname(out_path), exist_ok=True)
                 if media_row["kind"] == "image":
-                    ok = self._build_image_thumb(media_row, abs_path, key, tier, out_path, target_w, quality)
-                else:
-                    ok = self._build_video_thumb(media_row, abs_path, out_path, target_w, quality)
-                return (out_path, "image/webp") if ok else (None, "broken")
+                    webp_bytes = self._build_image_thumb(
+                        media_row, abs_path, key, tier, out_path, target_w, quality, foreground=foreground
+                    )
+                    return (out_path, "image/webp", webp_bytes) if webp_bytes else (None, "broken", None)
+                ok = self._build_video_thumb(media_row, abs_path, out_path, target_w, quality)
+                return (out_path, "image/webp", None) if ok else (None, "broken", None)
         finally:
             if foreground:
                 self._exit_fg()
@@ -916,7 +1196,8 @@ class ThumbEngine:
         out_path: str,
         target_w: int,
         quality: int,
-    ) -> bool:
+        foreground: bool = True,
+    ) -> bytes | None:
         tmp_path = f"{out_path}.{threading.get_ident()}.tmp"
         sm_tmp: str | None = None
         try:
@@ -949,7 +1230,11 @@ class ThumbEngine:
                     rgb = im
 
                 rgb.thumbnail((target_w, target_w * 3), Image.Resampling.BILINEAR)
-                rgb.save(tmp_path, format="WEBP", quality=quality, method=0)
+                buf = io.BytesIO()
+                rgb.save(buf, format="WEBP", quality=quality, method=0)
+                webp_bytes = buf.getvalue()
+                with open(tmp_path, "wb") as tf:
+                    tf.write(webp_bytes)
                 os.replace(tmp_path, out_path)
 
                 # Single-read dual-tier write: emit missing 'sm' from same decoded image at near-zero cost
@@ -965,9 +1250,19 @@ class ThumbEngine:
                         os.replace(sm_tmp, sm_path)
 
             if media_row.get("width") is None or media_row.get("height") is None:
-                self.db.update_media_probe(int(media_row["id"]), int(orig_w), int(orig_h))
-            self._lazy_check_motion(media_row, abs_path)
-            return True
+                if foreground:
+                    try:
+                        self.prefetch_pool.submit(
+                            self.db.update_media_probe, int(media_row["id"]), int(orig_w), int(orig_h)
+                        )
+                    except Exception:
+                        pass
+                else:
+                    self.db.update_media_probe(int(media_row["id"]), int(orig_w), int(orig_h))
+            # Never stall cold foreground thumb requests with extra 15-30MB motion/GPS scans + SQLite writes
+            if not foreground:
+                self._lazy_check_motion(media_row, abs_path)
+            return webp_bytes
         except Exception:
             for tp in (tmp_path, sm_tmp):
                 if tp:
@@ -976,7 +1271,7 @@ class ThumbEngine:
                             os.unlink(tp)
                     except OSError:
                         pass
-            return False
+            return None
 
     def _build_video_thumb(
         self,
@@ -987,7 +1282,7 @@ class ThumbEngine:
         quality: int,
     ) -> bool:
         dur = media_row.get("duration")
-        # Skip slow ffprobe HDD seek on thumbnail creation; jump straight to fast single-pass ffmpeg
+        # Skip slow ffprobe HDD seek on thumbnail creation; jump straight to fast single-pass keyframe seek
         seek = min(3.0, max(0.0, float(dur) * 0.15)) if dur and dur > 0.4 else 1.0
         tmp_path = f"{out_path}.{threading.get_ident()}.tmp"
         for try_seek in (seek, 0.0):
@@ -997,8 +1292,10 @@ class ThumbEngine:
                     "-nostdin",
                     "-hide_banner",
                     "-loglevel", "error",
+                    "-noaccurate_seek",
                     "-ss", f"{try_seek:.2f}",
                     "-i", abs_path,
+                    "-an", "-sn", "-dn",
                     "-frames:v", "1",
                     "-vf", f"scale='min(iw,{target_w})':-2",
                     "-f", "webp",
@@ -1007,7 +1304,7 @@ class ThumbEngine:
                     "-compression_level", "0",
                     "-y", tmp_path,
                 ]
-                proc = subprocess.run(cmd, capture_output=True, timeout=15)
+                proc = subprocess.run(cmd, capture_output=True, timeout=12)
                 if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
                     os.replace(tmp_path, out_path)
                     return True

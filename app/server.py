@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import struct
 import tempfile
 import threading
 import time
@@ -59,6 +60,16 @@ BROKEN_PLACEHOLDER_SVG = (
     b'<path d="M126 224l24-22 18 15 12-10 14 17" fill="none" stroke="#9AA3AF" stroke-width="3" stroke-linecap="round"/>'
     b'</svg>'
 )
+
+THUMB_BATCH_MAGIC = b"FTHB\x01\x00\x00\x00"
+THUMB_BATCH_FRAME_STRUCT = struct.Struct(">IBBHI")
+
+
+def _pack_thumb_frame(media_id: int, data: bytes | None, mime: str, cache_hit: bool) -> bytes:
+    if not data:
+        return THUMB_BATCH_FRAME_STRUCT.pack(media_id, 2, 0, 0, 0)
+    status = 1 if mime == "image/jpeg" else 0
+    return THUMB_BATCH_FRAME_STRUCT.pack(media_id, status, 1 if cache_hit else 0, 0, len(data)) + data
 
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 _VIDEO_MIMES = {
@@ -574,7 +585,14 @@ def create_app(
         eff_page = page
         if rel_path == "":
             media_items, total_media = [], 0
-            siblings_payload: dict[str, Any] = {"prev": None, "next": None, "index": 0, "total": 0}
+            siblings_payload: dict[str, Any] = {
+                "prev": None,
+                "next": None,
+                "prev_cross_level": False,
+                "next_cross_level": False,
+                "index": 0,
+                "total": 0,
+            }
             stats = db_inst.get_stats(allowed_lib_ids=allowed)
             root_payload = {
                 "path": "",
@@ -635,10 +653,12 @@ def create_app(
                 if media_items:
                     thumbs_inst.prioritize_media_ids([int(m["id"]) for m in media_items[:120]])
             root_payload = _s_dir(request, cur_dir, fav_d)  # type: ignore[arg-type]
-            sib = db_inst.get_sibling_neighbors(cur_dir, sort=sort, order=order)  # type: ignore[arg-type]
+            sib = db_inst.get_sibling_neighbors(cur_dir, sort=sort, order=order, allowed_lib_ids=allowed)  # type: ignore[arg-type]
             siblings_payload = {
                 "prev": _s_dir(request, sib["prev"], fav_d) if sib["prev"] else None,
                 "next": _s_dir(request, sib["next"], fav_d) if sib["next"] else None,
+                "prev_cross_level": bool(sib.get("prev_cross_level")),
+                "next_cross_level": bool(sib.get("next_cross_level")),
                 "index": sib["index"],
                 "total": sib["total"],
             }
@@ -829,6 +849,38 @@ def create_app(
             ]
         })
 
+    def _add_album_items_from_body(album_id: int, body: dict[str, Any], allowed: set[int] | None) -> int:
+        added = 0
+        if body.get("media_ids"):
+            mids = body.get("media_ids") or []
+            if allowed is not None:
+                mmap = db_inst.get_media_by_ids(mids)
+                mids = [mid for mid in mids if int(mid) in mmap and int(mmap[int(mid)]["library_id"]) in allowed]
+            added += db_inst.add_media_to_album(album_id, mids)
+        raw_dirs: list[str] = []
+        if body.get("dir_path"):
+            raw_dirs.append(str(body["dir_path"]))
+        if isinstance(body.get("dir_paths"), list):
+            for dp in body["dir_paths"]:
+                if dp:
+                    raw_dirs.append(str(dp))
+        seen_dirs: set[str] = set()
+        recursive = bool(body.get("recursive", True))
+        for raw_dp in raw_dirs:
+            norm_dp = norm_abs_path(raw_dp)
+            if not norm_dp or norm_dp in seen_dirs:
+                continue
+            seen_dirs.add(norm_dp)
+            d_row = db_inst.get_directory(norm_dp)
+            if allowed is None or (d_row and int(d_row["library_id"]) in allowed):
+                added += db_inst.add_dir_to_album(
+                    album_id,
+                    norm_dp,
+                    recursive=recursive,
+                    allowed_lib_ids=allowed,
+                )
+        return added
+
     async def api_albums_create(request: Request) -> JSONResponse:
         try:
             body = await request.json()
@@ -836,24 +888,15 @@ def create_app(
             owner_uid = int(u["id"]) if (auth_inst.is_auth_enabled() and u) else 0
             alb = db_inst.create_album(body.get("name", ""), body.get("description", ""), owner_user_id=owner_uid)
             allowed = _allowed_lib_ids(request)
-            added = 0
-            if body.get("media_ids"):
-                mids = body["media_ids"]
-                if allowed is not None:
-                    mmap = db_inst.get_media_by_ids(mids)
-                    mids = [mid for mid in mids if int(mid) in mmap and int(mmap[int(mid)]["library_id"]) in allowed]
-                added += db_inst.add_media_to_album(int(alb["id"]), mids)
-            if body.get("dir_path"):
-                d_row = db_inst.get_directory(norm_abs_path(body["dir_path"]))
-                if allowed is None or (d_row and int(d_row["library_id"]) in allowed):
-                    added += db_inst.add_dir_to_album(
-                        int(alb["id"]),
-                        body["dir_path"],
-                        recursive=bool(body.get("recursive", True)),
-                        allowed_lib_ids=allowed,
-                    )
-            alb = db_inst.get_album(int(alb["id"]), allowed_lib_ids=allowed) or alb
-            return JSONResponse({"album": _serialize_album(alb), "added": added})
+            aid = int(alb["id"])
+            added = _add_album_items_from_body(aid, body, allowed)
+            alb = db_inst.get_album(aid, allowed_lib_ids=allowed) or alb
+            sources = db_inst.list_album_sources(aid, allowed_lib_ids=allowed)
+            return JSONResponse({
+                "album": _serialize_album(alb),
+                "added": added,
+                "sources": [_serialize_album_source(s) for s in sources],
+            })
         except Exception as exc:
             return _err_response(exc)
 
@@ -870,7 +913,9 @@ def create_app(
     async def api_albums_detail(request: Request) -> JSONResponse:
         album_id = int(request.path_params["album_id"])
         allowed = _allowed_lib_ids(request)
-        alb = db_inst.get_album(album_id, allowed_lib_ids=allowed)
+        include_sources = request.query_params.get("include_sources", "1") not in ("0", "false", "no")
+        include_media = request.query_params.get("include_media", "1") not in ("0", "false", "no")
+        alb = db_inst.get_album(album_id, allowed_lib_ids=allowed, compute_source_count=not include_sources)
         if not alb:
             return JSONResponse({"error": "相册不存在"}, status_code=404)
         u = _req_user(request)
@@ -885,26 +930,35 @@ def create_app(
         source_dir = request.query_params.get("source_dir", "")
         source_recursive = request.query_params.get("source_recursive", "0") in ("1", "true", "yes")
         _, fav_m = _fav_sets(request)
-        items, total = db_inst.list_album_media(
-            album_id,
-            page=page,
-            page_size=page_size,
-            allowed_lib_ids=allowed,
-            source_dir=source_dir,
-            source_recursive=source_recursive,
-        )
-        sources = db_inst.list_album_sources(album_id, allowed_lib_ids=allowed)
-        return JSONResponse({
+        sources = db_inst.list_album_sources(album_id, allowed_lib_ids=allowed) if include_sources else None
+        if sources is not None:
+            alb["source_count"] = len(sources)
+        if include_media:
+            items, total = db_inst.list_album_media(
+                album_id,
+                page=page,
+                page_size=page_size,
+                allowed_lib_ids=allowed,
+                source_dir=source_dir,
+                source_recursive=source_recursive,
+            )
+        else:
+            items, total = [], int(alb.get("item_count") or 0)
+        eff_page = max(1, page)
+        eff_ps = max(1, min(500, page_size))
+        payload: dict[str, Any] = {
             "album": _serialize_album(alb),
-            "sources": [_serialize_album_source(s) for s in sources],
             "media": [_s_media(request, m, fav_m) for m in items],
             "pagination": {
-                "page": max(1, page),
-                "page_size": max(1, min(500, page_size)),
+                "page": eff_page,
+                "page_size": eff_ps,
                 "total": total,
-                "has_more": max(1, page) * max(1, min(500, page_size)) < total,
+                "has_more": (eff_page * eff_ps < total) if include_media else False,
             },
-        })
+        }
+        if sources is not None:
+            payload["sources"] = [_serialize_album_source(s) for s in sources]
+        return JSONResponse(payload)
 
     async def api_albums_patch(request: Request) -> JSONResponse:
         try:
@@ -944,23 +998,14 @@ def create_app(
                 return JSONResponse({"error": "无权修改该相册"}, status_code=403)
             body = await request.json()
             allowed = _allowed_lib_ids(request)
-            added = 0
-            if body.get("media_ids"):
-                mids = body.get("media_ids") or []
-                if allowed is not None:
-                    mmap = db_inst.get_media_by_ids(mids)
-                    mids = [mid for mid in mids if int(mid) in mmap and int(mmap[int(mid)]["library_id"]) in allowed]
-                added += db_inst.add_media_to_album(album_id, mids)
-            if body.get("dir_path"):
-                d_row = db_inst.get_directory(norm_abs_path(body["dir_path"]))
-                if allowed is None or (d_row and int(d_row["library_id"]) in allowed):
-                    added += db_inst.add_dir_to_album(
-                        album_id,
-                        body["dir_path"],
-                        recursive=bool(body.get("recursive", True)),
-                        allowed_lib_ids=allowed,
-                    )
-            return JSONResponse({"added": added, "album": _serialize_album(db_inst.get_album(album_id, allowed_lib_ids=allowed))})  # type: ignore[arg-type]
+            added = _add_album_items_from_body(album_id, body, allowed)
+            alb = db_inst.get_album(album_id, allowed_lib_ids=allowed)
+            sources = db_inst.list_album_sources(album_id, allowed_lib_ids=allowed)
+            return JSONResponse({
+                "added": added,
+                "album": _serialize_album(alb) if alb else None,
+                "sources": [_serialize_album_source(s) for s in sources],
+            })
         except Exception as exc:
             return _err_response(exc)
 
@@ -1001,13 +1046,37 @@ def create_app(
             if not _can_edit_album(request, cur):
                 return JSONResponse({"error": "无权修改该相册"}, status_code=403)
             body = await request.json()
-            res = db_inst.remove_album_source(
-                album_id,
-                source_id=body.get("source_id"),
-                dir_path=body.get("dir_path", ""),
-                recursive=body.get("recursive"),
-                remove_media=bool(body.get("remove_media", True)),
-            )
+            remove_media = bool(body.get("remove_media", True))
+            items = body.get("items")
+            if isinstance(items, list) and items:
+                total_removed_media = 0
+                removed_sources = 0
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    r = db_inst.remove_album_source(
+                        album_id,
+                        source_id=it.get("source_id"),
+                        dir_path=str(it.get("dir_path", "")),
+                        recursive=it.get("recursive"),
+                        remove_media=remove_media,
+                    )
+                    total_removed_media += int(r.get("removed_media") or 0)
+                    if r.get("removed_source") or int(r.get("removed_media") or 0) > 0:
+                        removed_sources += 1
+                res: dict[str, Any] = {
+                    "removed_source": removed_sources > 0,
+                    "removed_sources": removed_sources,
+                    "removed_media": total_removed_media,
+                }
+            else:
+                res = db_inst.remove_album_source(
+                    album_id,
+                    source_id=body.get("source_id"),
+                    dir_path=body.get("dir_path", ""),
+                    recursive=body.get("recursive"),
+                    remove_media=remove_media,
+                )
             allowed = _allowed_lib_ids(request)
             alb = db_inst.get_album(album_id, allowed_lib_ids=allowed)
             sources = db_inst.list_album_sources(album_id, allowed_lib_ids=allowed)
@@ -2206,6 +2275,159 @@ def create_app(
         mime = status if status in ("image/jpeg", "image/webp") else "image/webp"
         return FileResponse(thumb_file, media_type=mime, headers={"Cache-Control": cc})
 
+    async def api_thumbs_batch(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_ids = body.get("ids") if isinstance(body, dict) else []
+        tier_raw = str(body.get("size", "sm")) if isinstance(body, dict) else "sm"
+        tier = tier_raw if tier_raw in ("sm", "md") else "sm"
+
+        clean_ids: list[int] = []
+        seen_ids: set[int] = set()
+        if isinstance(raw_ids, list):
+            for raw_id in raw_ids:
+                try:
+                    mid = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if mid <= 0 or mid > 0xFFFFFFFF or mid in seen_ids:
+                    continue
+                seen_ids.add(mid)
+                clean_ids.append(mid)
+                if len(clean_ids) >= 64:
+                    break
+
+        batch_headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+        if not clean_ids:
+            return Response(THUMB_BATCH_MAGIC, media_type="application/x-folio-thumbs-v1", headers=batch_headers)
+
+        rows_map = db_inst.get_media_by_ids(clean_ids)
+        broken_ids: list[int] = []
+        readable_rows: list[tuple[int, dict[str, Any]]] = []
+        for mid in clean_ids:
+            row = rows_map.get(mid)
+            if not row or not _can_read_media(request, row):
+                broken_ids.append(mid)
+            else:
+                readable_rows.append((mid, row))
+
+        def _classify() -> tuple[list[tuple[int, dict[str, Any], str]], list[tuple[int, dict[str, Any]]]]:
+            hot: list[tuple[int, dict[str, Any], str]] = []
+            cold: list[tuple[int, dict[str, Any]]] = []
+            for mid, row in readable_rows:
+                cpath = thumbs_inst.get_cached_thumb_path(row, tier)
+                if cpath:
+                    hot.append((mid, row, cpath))
+                else:
+                    cold.append((mid, row))
+            return hot, cold
+
+        hot_items, cold_items = await asyncio.to_thread(_classify)
+        loop = asyncio.get_running_loop()
+
+        def _read_hot_chunk(chunk: list[tuple[int, dict[str, Any], str]]) -> tuple[bytes, list[tuple[int, dict[str, Any]]]]:
+            out = bytearray()
+            missed: list[tuple[int, dict[str, Any]]] = []
+            for mid, row, cpath in chunk:
+                try:
+                    with open(cpath, "rb") as f:
+                        data = f.read()
+                    if data:
+                        out.extend(_pack_thumb_frame(mid, data, "image/webp", True))
+                        continue
+                except OSError:
+                    pass
+                missed.append((mid, row))
+            return bytes(out), missed
+
+        async def _stream():
+            yield THUMB_BATCH_MAGIC
+            if broken_ids:
+                yield b"".join(_pack_thumb_frame(mid, None, "broken", False) for mid in broken_ids)
+
+            for idx in range(0, len(hot_items), 6):
+                if await request.is_disconnected():
+                    return
+                chunk_bytes, missed = await asyncio.to_thread(_read_hot_chunk, hot_items[idx:idx + 6])
+                if missed:
+                    cold_items.extend(missed)
+                if chunk_bytes:
+                    yield chunk_bytes
+
+            if not cold_items:
+                return
+
+            thumbs_inst.note_foreground_activity()
+            cold_conc = min(8, max(2, thumbs_inst.get_thumb_workers()))
+            cold_images = sorted(
+                [(mid, row) for mid, row in cold_items if row.get("kind") != "video"],
+                key=lambda x: (str(x[1].get("dir_path") or ""), str(x[1].get("rel_path") or "")),
+            )
+            cold_videos = sorted(
+                [(mid, row) for mid, row in cold_items if row.get("kind") == "video"],
+                key=lambda x: (str(x[1].get("dir_path") or ""), str(x[1].get("rel_path") or "")),
+            )
+            img_iter = iter(cold_images)
+            vid_iter = iter(cold_videos)
+            img_done = False
+            vid_done = False
+            pending: dict[asyncio.Task[tuple[bytes | None, str, bool]], tuple[int, bool]] = {}
+            video_conc_cap = 2
+            active_videos = 0
+
+            def _fill() -> None:
+                nonlocal img_done, vid_done, active_videos
+                while len(pending) < cold_conc:
+                    picked: tuple[int, dict[str, Any], bool] | None = None
+                    if not img_done:
+                        try:
+                            mid, row = next(img_iter)
+                            picked = (mid, row, False)
+                        except StopIteration:
+                            img_done = True
+                    if picked is None and not vid_done and active_videos < video_conc_cap:
+                        try:
+                            mid, row = next(vid_iter)
+                            picked = (mid, row, True)
+                        except StopIteration:
+                            vid_done = True
+                    if picked is None:
+                        break
+                    mid, row, is_vid = picked
+                    fut = asyncio.ensure_future(
+                        loop.run_in_executor(thumbs_inst.fg_pool, thumbs_inst.get_or_create_thumb_bytes, row, tier, True)
+                    )
+                    pending[fut] = (mid, is_vid)
+                    if is_vid:
+                        active_videos += 1
+
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    _fill()
+                    if not pending:
+                        break
+                    done, _ = await asyncio.wait(pending.keys(), timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+                    if done:
+                        thumbs_inst.note_foreground_activity()
+                    for fut in done:
+                        mid, is_vid = pending.pop(fut)
+                        if is_vid:
+                            active_videos = max(0, active_videos - 1)
+                        try:
+                            data, mime, hit = fut.result()
+                        except Exception:
+                            data, mime, hit = None, "broken", False
+                        yield _pack_thumb_frame(mid, data, mime, hit)
+            finally:
+                for fut in list(pending.keys()):
+                    fut.cancel()
+
+        return StreamingResponse(_stream(), media_type="application/x-folio-thumbs-v1", headers=batch_headers)
+
     async def api_video_preview(request: Request) -> Response:
         media_id = int(request.path_params["media_id"])
         row = db_inst.get_media_by_id(media_id)
@@ -2289,23 +2511,58 @@ def create_app(
                 end = min(end, file_size - 1)
                 length = end - start + 1
 
+                hit_bytes: bytes | None = None
+                is_full_hit = False
+                if row["kind"] == "video":
+                    hit_bytes, is_full_hit = thumbs_inst.get_video_hot_range(row, start, end)
+
+                range_headers = {
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                }
+                if hit_bytes is not None and is_full_hit:
+                    return Response(
+                        content=hit_bytes,
+                        status_code=206,
+                        media_type=mime_type,
+                        headers={**range_headers, "X-Folio-Cache": "ram-vslice"},
+                    )
+
                 async def _range_gen():
+                    disk_start = start
+                    remaining = length
+                    if hit_bytes:
+                        take = hit_bytes if len(hit_bytes) <= remaining else hit_bytes[:remaining]
+                        disk_start += len(take)
+                        remaining -= len(take)
+                        yield take
+                    if remaining <= 0 or await request.is_disconnected():
+                        return
                     with open(abs_path, "rb") as f:
-                        f.seek(start)
-                        remaining = length
+                        f.seek(disk_start)
+                        try:
+                            os.posix_fadvise(
+                                f.fileno(),
+                                disk_start,
+                                min(remaining, 16 * 1024 * 1024),
+                                os.POSIX_FADV_SEQUENTIAL,
+                            )
+                        except (AttributeError, OSError):
+                            pass
+                        first_chunk = hit_bytes is None
                         while remaining > 0:
-                            chunk = await asyncio.to_thread(f.read, min(524288, remaining))
+                            read_sz = min(262144 if first_chunk else 1048576, remaining)
+                            first_chunk = False
+                            chunk = await asyncio.to_thread(f.read, read_sz)
                             if not chunk:
                                 break
                             remaining -= len(chunk)
                             yield chunk
 
-                headers = {
-                    **base_headers,
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Content-Length": str(length),
-                }
-                return StreamingResponse(_range_gen(), status_code=206, media_type=mime_type, headers=headers)
+                if row["kind"] == "video":
+                    range_headers["X-Folio-Cache"] = "ram-vprefix" if hit_bytes else "disk"
+                return StreamingResponse(_range_gen(), status_code=206, media_type=mime_type, headers=range_headers)
 
         if row["kind"] == "image" and request.query_params.get("download") != "1":
             ram_hit = thumbs_inst.get_ram_raw(row)
@@ -2514,26 +2771,46 @@ def create_app(
             seek = max(0.0, float(request.query_params.get("t", "0")))
         except ValueError:
             seek = 0.0
+        mode = (request.query_params.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "remux", "encode"):
+            mode = "auto"
+
+        can_remux = False
+        if mode == "remux":
+            can_remux = True
+        elif mode == "auto":
+            probe = await asyncio.to_thread(thumbs_inst.probe_video_streams, row, abs_path)
+            v_codec = (probe.get("v_codec") or "").lower()
+            v_pix_fmt = (probe.get("v_pix_fmt") or "").lower()
+            can_remux = (v_codec == "h264") and (v_pix_fmt in ("yuv420p", "yuvj420p"))
 
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error"]
         if seek > 0:
             cmd.extend(["-ss", f"{seek:.2f}"])
-        cmd.extend([
-            "-i", abs_path,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "22",
-            "-pix_fmt", "yuv420p",
-            "-vf", "scale='min(1920,iw)':-2",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ac", "2",
-            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4",
-            "pipe:1",
-        ])
+        cmd.extend(["-i", abs_path, "-map", "0:v:0", "-map", "0:a:0?"])
+        if can_remux:
+            cmd.extend([
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "160k",
+                "-ac", "2",
+                "-avoid_negative_ts", "make_zero",
+            ])
+            transcode_tag = "remux"
+        else:
+            cmd.extend([
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "22",
+                "-g", "48",
+                "-pix_fmt", "yuv420p",
+                "-vf", "scale='min(1920,iw)':-2",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-ac", "2",
+            ])
+            transcode_tag = "encode"
+        cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -2560,7 +2837,11 @@ def create_app(
                         except Exception:
                             pass
 
-        return StreamingResponse(_stream_mp4(), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+        return StreamingResponse(
+            _stream_mp4(),
+            media_type="video/mp4",
+            headers={"Cache-Control": "no-store", "X-Folio-Transcode": transcode_tag},
+        )
 
     async def index_page(_request: Request) -> FileResponse:
         return FileResponse(INDEX_HTML, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
@@ -2634,6 +2915,7 @@ def create_app(
         Route("/api/cache/clear-ram", api_cache_clear_ram, methods=["POST"]),
         Route("/api/cache/clear-lg", api_cache_clear_ram, methods=["POST"]),
         Route("/api/thumb/prefetch", api_thumb_prefetch, methods=["POST"]),
+        Route("/api/thumbs/batch", api_thumbs_batch, methods=["POST"]),
         Route("/api/ai/status", api_ai_status, methods=["GET"]),
         Route("/api/ai/config", api_ai_config_patch, methods=["PATCH"]),
         Route("/api/ai/model/download", api_ai_model_download, methods=["POST"]),

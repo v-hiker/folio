@@ -729,6 +729,31 @@ class FolioV2IntegrationTest(unittest.TestCase):
         self.assertNotIn("p1.jpg", rem_names)
         self.assertIn("c1.jpg", rem_names)
 
+        # Verify fast on-demand flags on /api/albums/{id} and strict prefix isolation on B-tree range SQL
+        no_src = self.client.get(f"/api/albums/{alb_id}?include_sources=0").json()
+        self.assertNotIn("sources", no_src)
+        self.assertGreaterEqual(len(no_src["media"]), 1)
+
+        only_src = self.client.get(f"/api/albums/{alb_id}?include_media=0&include_sources=1").json()
+        self.assertEqual(only_src["media"], [])
+        self.assertFalse(only_src["pagination"]["has_more"])
+        self.assertEqual(len(only_src["sources"]), only_src["album"]["source_count"])
+
+        # Prefix isolation: create sibling directory sharing prefix with child_dir ("子图集" vs "子图集_extra")
+        prefix_sib = os.path.join(parent_dir, "子图集_extra")
+        os.makedirs(prefix_sib, exist_ok=True)
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(os.path.join(prefix_sib, "ps1.jpg"), format="JPEG")
+        self.scanner.scan(parent_dir)
+        b_ps = self.client.get(f"/api/browse?path={prefix_sib}").json()
+        ps1_id = b_ps["media"][0]["id"]
+        self.client.post(f"/api/albums/{alb_id}/media", json={"media_ids": [ps1_id]})
+        filt_child = self.client.get(
+            f"/api/albums/{alb_id}?source_dir={child_dir}&source_recursive=1"
+        ).json()
+        self.assertEqual({m["name"] for m in filt_child["media"]}, {"c1.jpg"})
+        # Clean up prefix_sib media from album before remaining assertions if any
+        self.client.request("DELETE", f"/api/albums/{alb_id}/media", json={"media_ids": [ps1_id]})
+
         # Remove derived source extra_dir and ensure disk files are untouched
         rm_derived = self.client.request(
             "DELETE",
@@ -738,6 +763,45 @@ class FolioV2IntegrationTest(unittest.TestCase):
         self.assertEqual(rm_derived["removed_media"], 1)
         self.assertTrue(os.path.isfile(os.path.join(parent_dir, "p1.jpg")))
         self.assertTrue(os.path.isfile(os.path.join(extra_dir, "e1.jpg")))
+
+        # Batch multi-folder create / add (`dir_paths`) and batch remove (`items`)
+        batch_d1 = os.path.join(self.lib_dir, "作者Batch", "目录1")
+        batch_d2 = os.path.join(self.lib_dir, "作者Batch", "目录2")
+        os.makedirs(batch_d1, exist_ok=True)
+        os.makedirs(batch_d2, exist_ok=True)
+        Image.new("RGB", (100, 100), (10, 80, 140)).save(os.path.join(batch_d1, "b1.jpg"))
+        Image.new("RGB", (100, 100), (20, 90, 150)).save(os.path.join(batch_d2, "b2.jpg"))
+        self.scanner.scan(os.path.join(self.lib_dir, "作者Batch"))
+
+        balb = self.client.post(
+            "/api/albums",
+            json={"name": "BatchAlbum", "dir_paths": [batch_d1, batch_d2], "recursive": True},
+        ).json()
+        self.assertEqual(balb["added"], 2)
+        self.assertEqual(len(balb["sources"]), 2)
+        b_id = balb["album"]["id"]
+
+        badd = self.client.post(
+            f"/api/albums/{b_id}/media",
+            json={"dir_paths": [extra_dir], "recursive": True},
+        ).json()
+        self.assertEqual(badd["added"], 2)
+        self.assertEqual(len(badd["sources"]), 3)
+
+        brm = self.client.request(
+            "DELETE",
+            f"/api/albums/{b_id}/sources",
+            json={
+                "items": [
+                    {"dir_path": batch_d1},
+                    {"dir_path": batch_d2},
+                ],
+                "remove_media": True,
+            },
+        ).json()
+        self.assertEqual(brm["removed_sources"], 2)
+        self.assertEqual(brm["removed_media"], 2)
+        self.assertEqual(len(brm["sources"]), 1)
 
     def test_lucky_random_excludes_current_and_escapes_leaf_dir(self) -> None:
         self.scanner.scan("")
@@ -1216,6 +1280,247 @@ class FolioV2IntegrationTest(unittest.TestCase):
             ).json()["schedule"]
             self.assertEqual(sched["daily_scan_mode"], "fast")
             self.assertFalse(sched["auto_meta"])
+
+    def test_batch_thumb_streaming_hot_cold_and_rbac(self) -> None:
+        import struct
+
+        self.scanner.scan("")
+        set_a = os.path.join(self.lib_dir, "作者A", "01_套图")
+        ro_sub = os.path.join(self.lib2_dir, "只读子册")
+        b = self.client.get(f"/api/browse?path={set_a}&sort=name&order=asc").json()
+        m1, m2, m3 = b["media"][0], b["media"][1], b["media"][2]
+        ro_m = self.client.get(f"/api/browse?path={ro_sub}").json()["media"][0]
+
+        for m_item in (m1, m2, m3):
+            row = self.db.get_media_by_id(m_item["id"])
+            if row:
+                self.thumbs.invalidate_media_cache(row)
+
+        def _parse_stream(raw: bytes) -> list[tuple[int, int, int, bytes]]:
+            self.assertTrue(raw.startswith(b"FTHB\x01\x00\x00\x00"))
+            pos = 8
+            frames: list[tuple[int, int, int, bytes]] = []
+            while pos < len(raw):
+                self.assertLessEqual(pos + 12, len(raw))
+                mid, status, cache_hit, _resv, plen = struct.unpack(">IBBHI", raw[pos:pos + 12])
+                pos += 12
+                self.assertLessEqual(pos + plen, len(raw))
+                payload = raw[pos:pos + plen]
+                pos += plen
+                frames.append((mid, status, cache_hit, payload))
+            self.assertEqual(pos, len(raw))
+            return frames
+
+        # 1. Cold miss + dedup + invalid ID
+        res1 = self.client.post(
+            "/api/thumbs/batch",
+            json={"ids": [m1["id"], m2["id"], m1["id"], 999999], "size": "sm"},
+        )
+        self.assertEqual(res1.status_code, 200)
+        self.assertTrue(res1.headers["content-type"].startswith("application/x-folio-thumbs-v1"))
+        f1 = _parse_stream(res1.content)
+        self.assertEqual([x[0] for x in f1].count(m1["id"]), 1)
+        by_id1 = {mid: (st, hit, pl) for mid, st, hit, pl in f1}
+        self.assertEqual(by_id1[999999][0], 2)
+        self.assertEqual(by_id1[999999][2], b"")
+        self.assertEqual(by_id1[m1["id"]][0], 0)
+        self.assertEqual(by_id1[m1["id"]][1], 0)
+        self.assertEqual(by_id1[m1["id"]][2][:4], b"RIFF")
+        self.assertEqual(by_id1[m2["id"]][0], 0)
+        self.assertEqual(by_id1[m2["id"]][1], 0)
+
+        # 2. Mixed hot (m1) + cold (m3): hot frame must stream BEFORE cold frame
+        res2 = self.client.post(
+            "/api/thumbs/batch",
+            json={"ids": [m3["id"], m1["id"]], "size": "sm"},
+        )
+        self.assertEqual(res2.status_code, 200)
+        f2 = _parse_stream(res2.content)
+        self.assertEqual(len(f2), 2)
+        self.assertEqual(f2[0][0], m1["id"])
+        self.assertEqual(f2[0][1], 0)
+        self.assertEqual(f2[0][2], 1)  # hot cache hit
+        self.assertEqual(f2[1][0], m3["id"])
+        self.assertEqual(f2[1][1], 0)
+        self.assertEqual(f2[1][2], 0)  # cold generated
+
+        # 3. Max batch cap (<= 64)
+        many_ids = [m1["id"]] + list(range(10000, 10090))
+        res_cap = self.client.post("/api/thumbs/batch", json={"ids": many_ids, "size": "sm"})
+        self.assertEqual(res_cap.status_code, 200)
+        f_cap = _parse_stream(res_cap.content)
+        self.assertEqual(len(f_cap), 64)
+
+        # 4. Multi-user RBAC isolation: unauthorized media_id emits status=2 broken frame
+        with TestClient(self.app) as admin_c:
+            st = admin_c.post(
+                "/api/auth/setup",
+                json={"username": "admin", "password": "secret123", "display_name": "Admin"},
+            )
+            self.assertEqual(st.status_code, 200)
+            u_res = admin_c.post(
+                "/api/users",
+                json={
+                    "username": "alice_batch",
+                    "password": "user1234",
+                    "role": "user",
+                    "library_permissions": [{"library_id": self.lib1["id"], "can_write": False}],
+                },
+            )
+            self.assertEqual(u_res.status_code, 200)
+            try:
+                with TestClient(self.app) as alice_c:
+                    self.assertEqual(
+                        alice_c.post("/api/auth/login", json={"username": "alice_batch", "password": "user1234"}).status_code,
+                        200,
+                    )
+                    rbac_res = alice_c.post(
+                        "/api/thumbs/batch",
+                        json={"ids": [m1["id"], ro_m["id"]], "size": "sm"},
+                    )
+                    self.assertEqual(rbac_res.status_code, 200)
+                    f_rbac = {mid: (st_v, hit, pl) for mid, st_v, hit, pl in _parse_stream(rbac_res.content)}
+                    self.assertEqual(f_rbac[m1["id"]][0], 0)
+                    self.assertGreater(len(f_rbac[m1["id"]][2]), 100)
+                    self.assertEqual(f_rbac[ro_m["id"]][0], 2)
+                    self.assertEqual(f_rbac[ro_m["id"]][2], b"")
+            finally:
+                admin_c.patch("/api/auth/settings", json={"enabled": False})
+
+    def test_cross_level_folder_navigation(self) -> None:
+        nav_lib_dir = os.path.join(self.vol_root, "CrossNav")
+        artist = os.path.join(nav_lib_dir, "Artist")
+        a_inner = os.path.join(artist, "A_Wrapper", "A_Inner")
+        b_p1 = os.path.join(artist, "B_Wrapper", "B_Mid", "B_Part1")
+        b_p2 = os.path.join(artist, "B_Wrapper", "B_Mid", "B_Part2")
+        c_inner = os.path.join(artist, "C_Wrapper", "C_Inner")
+        d_direct = os.path.join(artist, "D_Direct")
+        e_empty = os.path.join(artist, "E_Empty")
+        f_inner = os.path.join(artist, "F_Wrapper", "F_Inner")
+
+        for d in (a_inner, b_p1, b_p2, c_inner, d_direct, e_empty, f_inner):
+            os.makedirs(d, exist_ok=True)
+        for d in (a_inner, b_p1, b_p2, c_inner, d_direct, f_inner):
+            Image.new("RGB", (320, 240), (120, 160, 200)).save(os.path.join(d, "pic.jpg"), format="JPEG")
+
+        nav_lib = self.db.add_library(nav_lib_dir, name="跨级测试库", writable=True)
+        self.scanner.scan(nav_lib["root_path"])
+
+        ordered = [a_inner, b_p1, b_p2, c_inner, d_direct, f_inner]
+        res_by_path = {
+            p: self.client.get(f"/api/browse?path={p}&sort=name&order=asc").json()
+            for p in ordered
+        }
+
+        # Verify forward chain & skipped empty directory E_Empty & library boundary at F_Inner
+        for i, p in enumerate(ordered):
+            sib = res_by_path[p]["siblings"]
+            if i == 0:
+                self.assertIsNone(sib["prev"])
+                self.assertFalse(sib["prev_cross_level"])
+            else:
+                self.assertIsNotNone(sib["prev"], f"expected prev for {p}")
+                self.assertEqual(os.path.realpath(sib["prev"]["path"]), os.path.realpath(ordered[i - 1]))
+                expect_cross_prev = not (p == b_p2)
+                self.assertEqual(sib["prev_cross_level"], expect_cross_prev)
+
+            if i == len(ordered) - 1:
+                self.assertIsNone(sib["next"])
+                self.assertFalse(sib["next_cross_level"])
+            else:
+                self.assertIsNotNone(sib["next"], f"expected next for {p}")
+                self.assertEqual(os.path.realpath(sib["next"]["path"]), os.path.realpath(ordered[i + 1]))
+                expect_cross_next = not (p == b_p1)
+                self.assertEqual(sib["next_cross_level"], expect_cross_next)
+
+    def test_video_hot_slice_ram_cache_and_range_streaming(self) -> None:
+        from app.thumbs import locate_mp4_moov_box
+
+        vid_dir = os.path.join(self.lib_dir, "视频测试")
+        os.makedirs(vid_dir, exist_ok=True)
+        mp4_path = os.path.join(vid_dir, "tail_moov.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                mp4_path,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+        self.scanner.scan(vid_dir)
+        br = self.client.get(f"/api/browse?path={vid_dir}").json()
+        vitem = next(m for m in br["media"] if m["name"] == "tail_moov.mp4")
+        vrow = self.db.get_media_by_id(vitem["id"])
+        self.assertIsNotNone(vrow)
+
+        moov_loc = locate_mp4_moov_box(mp4_path)
+        self.assertIsNotNone(moov_loc)
+        moov_off, moov_sz = moov_loc
+        self.assertGreater(moov_off, 0)
+        self.assertGreater(moov_sz, 8)
+
+        # Prefetch API accepts video IDs too
+        pf = self.client.post("/api/thumb/prefetch", json={"media_ids": [vitem["id"]], "mode": "auto"})
+        self.assertEqual(pf.status_code, 200)
+
+        # Deterministic warm into RAM LRU and verify exact 206 Range hits
+        self.assertTrue(self.thumbs.prefetch_video_hot_slices(vrow))
+        with open(mp4_path, "rb") as f:
+            raw_bytes = f.read()
+
+        r_head = self.client.get(f"/api/raw/{vitem['id']}", headers={"Range": "bytes=0-1023"})
+        self.assertEqual(r_head.status_code, 206)
+        self.assertEqual(r_head.headers.get("x-folio-cache"), "ram-vslice")
+        self.assertEqual(r_head.content, raw_bytes[:1024])
+
+        r_moov = self.client.get(
+            f"/api/raw/{vitem['id']}",
+            headers={"Range": f"bytes={moov_off}-{moov_off + moov_sz - 1}"},
+        )
+        self.assertEqual(r_moov.status_code, 206)
+        self.assertEqual(r_moov.headers.get("x-folio-cache"), "ram-vslice")
+        self.assertEqual(r_moov.content, raw_bytes[moov_off:moov_off + moov_sz])
+
+        r_open = self.client.get(f"/api/raw/{vitem['id']}", headers={"Range": "bytes=0-"})
+        self.assertEqual(r_open.status_code, 206)
+        self.assertEqual(r_open.content, raw_bytes)
+
+    def test_transcode_remux_fast_path_and_encode_fallback(self) -> None:
+        vid_dir = os.path.join(self.lib_dir, "封装转码")
+        os.makedirs(vid_dir, exist_ok=True)
+        mkv_path = os.path.join(vid_dir, "clip_h264.mkv")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=520:duration=1.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                mkv_path,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+        self.scanner.scan(vid_dir)
+        br = self.client.get(f"/api/browse?path={vid_dir}").json()
+        mkv_item = next(m for m in br["media"] if m["name"] == "clip_h264.mkv")
+        self.assertTrue(mkv_item["prefer_transcode"])
+
+        res_remux = self.client.get(f"/api/transcode/{mkv_item['id']}")
+        self.assertEqual(res_remux.status_code, 200)
+        self.assertEqual(res_remux.headers.get("x-folio-transcode"), "remux")
+        self.assertIn(b"ftyp", res_remux.content[:32])
+
+        res_enc = self.client.get(f"/api/transcode/{mkv_item['id']}?mode=encode")
+        self.assertEqual(res_enc.status_code, 200)
+        self.assertEqual(res_enc.headers.get("x-folio-transcode"), "encode")
+        self.assertIn(b"ftyp", res_enc.content[:32])
 
 
 if __name__ == "__main__":
